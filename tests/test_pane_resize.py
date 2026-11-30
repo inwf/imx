@@ -138,6 +138,58 @@ def test_double_click_centers_only_the_selected_nested_split(sessions):
     terminal.command("stty size", "after-double", "13 38\n")
 
 
+@pytest.mark.parametrize("direction", ["right", "down"])
+@pytest.mark.parametrize("divide_first", [False, True])
+def test_double_click_equalizes_neighboring_panes(sessions, direction, divide_first):
+    terminal = PaneTerminal(sessions)
+    terminal.screen.resize(lines=48, columns=120)
+    terminal.child.setwinsize(48, 120)
+    terminal.split(direction)
+    terminal.visible("1: shell")
+    if divide_first:
+        terminal.focus(0)
+    terminal.split(direction)
+    terminal.visible("2: shell")
+
+    horizontal = direction == "right"
+    divider = (60, 8) if horizontal else (8, 24)
+    terminal.click(*divider)
+    terminal.click(*divider)
+    terminal.focused(2)
+    numbers = (0, 2, 1) if divide_first else (0, 1, 2)
+    shares = (2, 3, 3) if divide_first else (3, 3, 2)
+    start = 0
+    for number, share in zip(numbers, shares):
+        expected = (start, 0) if horizontal else (0, start)
+        terminal.wait(lambda: origin(terminal, number) == expected)
+        terminal.focus(number)
+        span = share * (15 if horizontal else 6)
+        size = f"46 {span - 2}\n" if horizontal else f"{span - 2} 118\n"
+        terminal.command("stty size", f"centered-{number}", size)
+        start += span
+
+
+def test_double_click_shared_border_uses_neighbors_at_pointer(sessions):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.split("down")
+    terminal.visible("2: shell")
+    terminal.focus(1)
+    terminal.split()
+    terminal.visible("3: shell")
+
+    terminal.click(50, 8)
+    terminal.click(50, 8)
+    terminal.wait(lambda: origin(terminal, 1) == (37, 0) and origin(terminal, 2) == (37, 15))
+    assert origin(terminal, 3) == (75, 0)
+    terminal.click(37, 22)
+    terminal.click(37, 22)
+    terminal.wait(lambda: origin(terminal, 1) == (50, 0) and origin(terminal, 2) == (50, 15))
+    assert origin(terminal, 3) == (75, 0)
+    terminal.focused(3)
+
+
 def test_drag_with_scrolled_small_terminal(sessions):
     terminal = PaneTerminal(sessions)
     terminal.split()
