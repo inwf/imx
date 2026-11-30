@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.1 (2026-11-30)
+
+### Fixed
+
+- Double-clicking a separator now equalizes the two panes beside the pointer. For example, three panes measuring 60, 30, and 30 columns become 45, 45, and 30 when the first separator is double-clicked. Horizontal separators follow the same rule for height. Shared borders respect each pane's minimum size.
+- Keypad Enter now confirms writable-session closure after Alt+W in terminals that send a distinct keypad key, including the Kitty keyboard protocol and application keypad mode.
+
 ## 0.21.0 — 2026-11-26
 
 ### Changed
