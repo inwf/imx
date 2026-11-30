@@ -181,7 +181,7 @@ Mouse mode defaults to off (`panes.mouse = false`). At ordinary shell prompts, d
 
 With mouse mode enabled, drag a separator with the left mouse button to resize adjacent panes. Both edges of the separator accept dragging, including in nested splits. Programs receive their updated terminal dimensions while you drag. Each pane keeps at least 12 columns and 5 rows including its border; the adjusted proportions are retained when the terminal resizes.
 
-Double-click either edge of a separator or the gap between its edges to center it. A vertical separator divides the available width equally and a horizontal separator divides the height equally, subject to pane minimum sizes. In a nested layout, this applies only to the split you double-click.
+Double-click either edge of a separator or the gap between its edges to equalize the two panes next to the pointer. With three panes measuring 60, 30, and 30 columns, double-clicking the first separator gives widths of 45, 45, and 30. A horizontal separator equalizes heights. Panes sharing the same separator move with it, subject to their minimum sizes.
 
 Press **Alt+Shift+Arrow** to grow the focused pane toward the arrow, or **Alt+Ctrl+Arrow** to shrink it by moving the opposite edge in the arrow direction. For example, Alt+Shift+Up moves the top edge up, and Alt+Ctrl+Down moves the top edge down. Each keypress moves the selected separator by one column or row. These shortcuts work with mouse mode off, preserve focus, and notify programs of their updated terminal dimensions.
 

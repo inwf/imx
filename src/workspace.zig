@@ -130,6 +130,64 @@ const Node = struct {
         return self.resizeFirst((if (split.axis == .right) x - self.rect.x else y - self.rect.y) - grab_offset - split.gap);
     }
 
+    fn extent(self: *const Node, axis: Axis) u16 {
+        return if (axis == .right) self.rect.width else self.rect.height;
+    }
+
+    const Edge = struct { span: i32, shrinkable: i32 };
+
+    fn measureEdge(self: *const Node, axis: Axis, start: bool, cross: i32) Edge {
+        if (self.content == .pane) {
+            const span: i32 = self.extent(axis);
+            const minimum_size = self.minimum();
+            return .{ .span = span, .shrinkable = span - (if (axis == .right) minimum_size.cols else minimum_size.rows) };
+        }
+        const split = self.content.split;
+        if (split.axis == axis) return (if (start) split.first else split.second).measureEdge(axis, start, cross);
+
+        // 共用这条边的窗格一起缩放，点击位置决定用哪个窗格计算中点。
+        const first = split.first.measureEdge(axis, start, cross);
+        const second = split.second.measureEdge(axis, start, cross);
+        const boundary: i32 = if (axis == .right) split.second.rect.y else split.second.rect.x;
+        return .{
+            .span = if (cross < boundary - split.gap / 2) first.span else second.span,
+            .shrinkable = @min(first.shrinkable, second.shrinkable),
+        };
+    }
+
+    fn resizeEdge(self: *Node, axis: Axis, start: bool, growth: i32) void {
+        if (self.content == .pane) return;
+        const split = &self.content.split;
+        if (split.axis != axis) {
+            split.first.resizeEdge(axis, start, growth);
+            split.second.resizeEdge(axis, start, growth);
+            return;
+        }
+        // 只改变靠近分隔线的子区域，把另一侧的尺寸保留在新比例中。
+        const first: i32 = split.first.extent(axis);
+        const available: i32 = self.extent(axis) - split.gap;
+        split.ratio = .{ .first = @intCast(first + if (start) growth else 0), .total = @intCast(available + growth) };
+        (if (start) split.first else split.second).resizeEdge(axis, start, growth);
+    }
+
+    fn centerSeparator(self: *Node, x: i32, y: i32) void {
+        const split = &self.content.split;
+        const axis = split.axis;
+        const cross = if (axis == .right) y else x;
+        const a = split.first.measureEdge(axis, false, cross);
+        const b = split.second.measureEdge(axis, true, cross);
+        const desired = @divFloor(b.span - a.span, 2);
+        const growth = std.math.clamp(desired, -a.shrinkable, b.shrinkable);
+        if (growth != 0) {
+            _ = self.resizeFirst(@as(i32, split.first.extent(axis)) + growth);
+            split.first.resizeEdge(axis, false, growth);
+            split.second.resizeEdge(axis, true, -growth);
+        }
+        if (a.span == split.first.extent(axis) and b.span == split.second.extent(axis) and growth == desired) {
+            split.ratio = .{};
+        }
+    }
+
     fn resizeFirst(self: *Node, desired: i32) bool {
         const split = &self.content.split;
         const horizontal = split.axis == .right;
@@ -991,7 +1049,7 @@ const App = struct {
                 }
                 if (drag.node) |node| {
                     if (released and self.separator_click != null and self.separator_click.?.repeated) {
-                        node.content.split.ratio = .{};
+                        node.centerSeparator(x, y);
                         self.separator_click = null;
                     } else if (node.resizeTo(x, y, drag.grab_offset) and !released) try self.arrange();
                 }
