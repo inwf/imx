@@ -125,6 +125,9 @@ pub const Decoder = struct {
     }
 
     fn decodeKey(self: *Decoder, bytes: []const u8) !vaxis.Parser.Result {
+        if (std.mem.eql(u8, bytes, "\x1bOM")) {
+            return .{ .n = bytes.len, .event = .{ .key_press = .{ .codepoint = vaxis.Key.kp_enter } } };
+        }
         if (bytes.len == 1 and bytes[0] >= 0x1c and bytes[0] <= 0x1f) {
             return .{ .n = 1, .event = .{ .key_press = .{
                 .codepoint = bytes[0] + 0x40,
