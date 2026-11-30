@@ -386,7 +386,8 @@ def test_cancel_session_close_keeps_zoom_size_output_and_input(sessions, columns
     for cell in (terminal.screen.buffer[0][4], terminal.screen.buffer[29][0]):
         assert cell.bg == border_color
         assert cell.fg == foreground
-    terminal.child.send("y\x1b[200~Y\r\x1b[201~\x1b[121;2:3u\x1bd\x1b[<0;10;3M")
+    terminal.child.send("y\x1b[200~Y\r\x1bOM\x1b[57414u\x1b[201~\x1b[121;2:3u\x1bd\x1b[<0;10;3M")
+    terminal.child.send("\x1b[57414;1:3u\x1b[57414;5u")
     assert "Enter: confirm" in terminal.screen.display[-1]
     trigger.touch()
     terminal.visible("LIVE_OUTPUT")
@@ -464,11 +465,17 @@ def test_closing_pane_waits_for_backend_without_blocking_other_panes(sessions):
     sessions.wait(lambda: [row["NAME"] for row in sessions.sessions()] == ["dev"])
 
 
-def test_close_shortcut_before_splitting_ends_session(sessions):
+@pytest.mark.parametrize("enter", [
+    pytest.param("\r", id="enter"),
+    pytest.param("\x1b[57414u", id="kitty-keypad-enter"),
+    pytest.param("\x1b[57414;129u", id="kitty-keypad-enter-numlock"),
+    pytest.param("\x1bOM", id="application-keypad-enter"),
+])
+def test_close_shortcut_before_splitting_ends_session(sessions, enter):
     child = sessions.spawn()
     child.send("\x1bw")
     child.expect_screen("Terminate session dev and its programs?")
-    child.send("\r")
+    child.send(enter)
     child.expect(pexpect.EOF)
     child.close()
     assert child.exitstatus == 0

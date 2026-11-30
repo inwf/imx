@@ -825,7 +825,7 @@ const App = struct {
             const key = event.key_press;
             if (key.matchExact(vaxis.Key.escape, .{})) {
                 self.cancelConfirmation(confirmation.pane);
-            } else if (key.matchExact(vaxis.Key.enter, .{})) {
+            } else if (key.matchExact(vaxis.Key.enter, .{}) or key.matchExact(vaxis.Key.kp_enter, .{})) {
                 pane.closing = confirmation.request;
                 self.confirmation = null;
                 self.dirty = true;
