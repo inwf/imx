@@ -26,8 +26,8 @@ pub fn build(b: *std.Build) void {
     });
     const ghostty = b.dependency("ghostty", .{
         .target = target,
-        // 终端库按需使用预留的内存页面，imx 自身保留安全检查。
-        .optimize = @as(std.builtin.OptimizeMode, if (optimize == .debug) .debug else .fast),
+        // 默认缩小终端库的代码映像，imx 自身保留安全检查。
+        .optimize = @as(std.builtin.OptimizeMode, if (optimize == .safe) .small else optimize),
         .@"emit-lib-vt" = true,
         .@"emit-xcframework" = false,
         .@"emit-macos-app" = false,

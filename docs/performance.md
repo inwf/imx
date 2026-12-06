@@ -35,6 +35,26 @@
 
 PSS 表示按比例分摊共享页面后的物理内存。后台、客户端、shell 和会话程序分别统计；客户端数据合计分屏管理进程和各个窗格的连接进程。
 
+## 交互内存
+
+2026-12-06 在 x86_64 WSL2 上用 Zig 0.17.0 的默认配置构建基线 `c8851d0` 和优化版本，使用 80×24 的真实 Bash 终端交替运行五轮。下表是操作完成后全部相关 imx 进程的合计 PSS 中位数，单位为 KiB。每个 PID 计入一次，Bash 和测试程序单独运行。
+
+| 场景 | 基线 | 优化后 | 减少 |
+| --- | ---: | ---: | ---: |
+| 单窗格停在提示符 | 4,945 | 4,733 | 212 |
+| 输入和退格共 120 次 | 4,945 | 4,733 | 212 |
+| 两个窗格切换焦点 120 次 | 5,473 | 5,249 | 224 |
+| 两个会话切换预览 120 次 | 8,638 | 8,391 | 247 |
+
+默认构建缩小了 Ghostty 的代码映像，窗格绘制使用固定的 ASCII 字符表，并为 Unicode 字符及组合字符分配行缓冲。在该架构上，libvaxis 当前画面与上一帧分别为每个单元分配 136 和 128 字节，80×24 的两个数组合计 495 KiB。单窗格基线的百分之一为 49.45 KiB。
+
+可以给出两个独立构建的可执行文件复测。JSON 包含每轮的逐进程数值和 SHA-256。
+
+```bash
+mkdir -p work/runtime
+TMPDIR="$PWD/work/runtime" uv run --frozen --project tests python tests/benchmark_interactive_memory.py --before work/before/bin/imx --after work/after/bin/imx --report work/interactive-memory.json
+```
+
 ## 空闲会话
 
 会话完成初始化后分离，历史仅包含初始化输出。
