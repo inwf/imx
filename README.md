@@ -297,7 +297,7 @@ List queries run concurrently with a shared one-second deadline. `STATUS` shows 
 | Backend output queues | Per connection: at least 256 KiB, allowing 128 bytes per screen cell, up to 16 MiB; memory is allocated as needed. Connections exceeding the limit are disconnected while the session keeps running |
 | Pane rendering queue | Up to 16 MiB for a complete screen update; rendering waits for queued output to drain |
 
-Pane rendering updates changed rows, reuses UTF-8 and frame buffers, and combines continuous output with a minimum refresh interval of 16 ms. Idle clients wait for events.
+Pane rendering updates changed rows and reuses UTF-8 and frame buffers. Focus changes and the focused pane's first output after a keystroke can refresh as soon as the previous frame has been sent. Continuous background output is combined at 16 ms intervals. Idle clients wait for events.
 
 OSC 8 hyperlinks remain clickable in split panes, zoomed panes, retained history, and session previews when the outer terminal supports hyperlinks.
 

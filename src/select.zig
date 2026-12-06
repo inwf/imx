@@ -58,6 +58,7 @@ const Selector = struct {
     scroll_delta: i32 = 0,
     scroll_changed: bool = false,
     scrolling: bool = false,
+    scroll_feedback_pending: bool = false,
     mouse_enabled: bool,
     pressed: ?Click = null,
     last_click: ?Click = null,
@@ -134,6 +135,7 @@ const Selector = struct {
         self.scroll_delta = 0;
         self.scroll_changed = false;
         self.scrolling = false;
+        self.scroll_feedback_pending = false;
         self.request.deinit(self.allocator);
         self.request = .{};
         self.reader.deinit(self.allocator);
@@ -199,7 +201,10 @@ const Selector = struct {
             else => return err,
         };
         self.message = "Loading preview...";
-        self.initial_deadline = try sys.monotonicMilliseconds() + 1000;
+        const now = try sys.monotonicMilliseconds();
+        self.initial_deadline = now + 1000;
+        // 快速响应与选中行一同绘制，较慢的后台再显示加载提示。
+        self.next_draw = now + 8;
         try self.requestPreview();
     }
 
@@ -223,6 +228,7 @@ const Selector = struct {
         self.scroll_delta = 0;
         self.scroll_changed = false;
         self.scrolling = true;
+        self.scroll_feedback_pending = true;
     }
 
     fn receive(self: *Selector) !void {
@@ -243,11 +249,14 @@ const Selector = struct {
                 .done => {
                     if (message.payload.len != 0) return error.InvalidMessage;
                     if (self.stream.handler.semantic_failure) return error.TerminalStateFailure;
+                    const first = self.initial_deadline != null;
+                    if (self.message != null or self.scroll_feedback_pending) self.next_draw = null;
                     if (self.message != null) self.repaint = true;
+                    self.scroll_feedback_pending = false;
                     self.message = null;
                     self.initial_deadline = null;
                     self.next_request = try sys.monotonicMilliseconds() + frame_interval_ms;
-                    try self.requestDirectory(self.selected);
+                    if (!first) try self.requestDirectory(self.selected);
                     self.dirty = true;
                 },
                 .failure => {

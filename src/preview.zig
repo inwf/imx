@@ -102,12 +102,14 @@ pub const Frame = struct {
         defer term.screens.switchTo(active);
         const pages = &term.screens.active.pages;
         const browsing = self.history != null;
-        if (!browsing) try source.update(allocator, term, revision);
         const height: u16 = @intCast(@min(size.rows, if (browsing) pages.total_rows else term.rows));
         const width = @min(size.cols, term.cols);
         const top = if (self.history) |history| @min(pages.pointFromPin(.screen, history.pin.*).?.screen.y, pages.total_rows - height) else liveTop(term, size);
         const cache_top = if (browsing) top else top - (pages.total_rows - term.rows);
         const full = self.size == null or !std.meta.eql(self.size.?, size) or self.screen != term.screens.active_key or self.top != cache_top or self.rows.items.len != height or self.rendered_history != browsing;
+        // 完整画面直接读取所有行，后续增量更新时再建立共享的行变化记录。
+        const track_changes = !browsing and (!full or source.revision != null);
+        if (track_changes) try source.update(allocator, term, revision);
         if (self.buffer == null) self.buffer = .init(allocator);
         const buffer = &self.buffer.?;
         buffer.clearRetainingCapacity();
@@ -120,7 +122,7 @@ pub const Frame = struct {
         var pin = pages.pin(.{ .screen = .{ .x = 0, .y = @intCast(top) } }).?;
         for (self.rows.items, 0..) |*cached, y| {
             if (y != 0) pin = pin.down(1).?;
-            const generation = if (browsing) 0 else source.rows.items[top + y - (pages.total_rows - term.rows)];
+            const generation = if (track_changes) source.rows.items[top + y - (pages.total_rows - term.rows)] else 0;
             if (!browsing and !full and cached.generation == generation) continue;
             const start = buffer.written().len;
             try buffer.writer.print("\x1b[0m\x1b[{d};1H\x1b[2K", .{y + 1});

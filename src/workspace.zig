@@ -260,6 +260,7 @@ const Pane = struct {
     state: render.State = .{},
     render_cache: render.Cache = .{},
     render_pending: bool = true,
+    awaiting_input_output: bool = false,
     selection: selection.State = .{},
     hold_until: ?i64 = null,
     input: protocol.Queue = .{},
@@ -577,6 +578,7 @@ const App = struct {
         }
         self.dirty = true;
         self.repaint = true;
+        self.next_frame = 0;
     }
 
     fn updateOffset(self: *App) void {
@@ -602,6 +604,7 @@ const App = struct {
         if (pane.term.modes.get(.focus_event)) try pane.input.append(self.allocator, "\x1b[I");
         self.updateOffset();
         self.dirty = true;
+        self.next_frame = 0;
     }
 
     fn focusDirection(self: *App, direction: Direction) !void {
@@ -877,9 +880,14 @@ const App = struct {
 
     fn input(self: *App, result: keyboard.Input.Result) !void {
         const pane = self.focused;
+        const queued = pane.input.pending().len;
+        defer if (pane.input.pending().len > queued) {
+            pane.awaiting_input_output = true;
+        };
         if (self.confirmation) |*confirmation| {
             const event = result.event orelse return;
             if (event != .key_press) return;
+            self.next_frame = 0;
             const key = event.key_press;
             if (key.matchExact(vaxis.Key.escape, .{})) {
                 self.cancelConfirmation(confirmation.pane);
@@ -892,8 +900,12 @@ const App = struct {
             }
             return;
         }
-        if (result.event) |event| if (event == .mouse) return self.handleMouse(event.mouse);
+        if (result.event) |event| if (event == .mouse) {
+            self.next_frame = 0;
+            return self.handleMouse(event.mouse);
+        };
         if (result.action) |action| {
+            self.next_frame = 0;
             if (result.bytes.len != 0 and !pane.close_requested) try pane.input.append(self.allocator, result.bytes);
             switch (action) {
                 .focus_left => return self.focusDirection(.left),
@@ -965,19 +977,22 @@ const App = struct {
                 if (event == .key_press) {
                     self.cancelSelection();
                     pane.selection.cancel(&pane.term);
-                    pane.term.screens.active.clearSelection();
-                    pane.term.scrollViewport(.bottom);
-                    pane.render_pending = true;
+                    const screen = pane.term.screens.active;
+                    if (screen.selection != null or screen.pages.viewport != .active) {
+                        screen.clearSelection();
+                        pane.term.scrollViewport(.bottom);
+                        pane.render_pending = true;
+                        self.dirty = true;
+                        self.next_frame = 0;
+                    }
                 }
                 if (event == .key_press and !pane.term.screens.active.kitty_keyboard.current().report_all and result.bytes.len > 0 and result.bytes[0] >= 0x20 and result.bytes[0] != 0x7f) {
-                    self.dirty = true;
                     return pane.input.append(self.allocator, result.bytes);
                 }
                 var writer: std.Io.Writer.Allocating = .init(self.allocator);
                 defer writer.deinit();
                 try encodeKey(&writer.writer, key, event == .key_release, &pane.term);
                 try pane.input.append(self.allocator, writer.written());
-                self.dirty = true;
                 return;
             },
             .focus_in, .focus_out => {
@@ -1370,7 +1385,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                 if (app.visible(pane)) app.dirty = true;
             }
         };
-        if (count == 0 or app.confirmation != null) if (app.keys.deadline) |until| if (after_poll >= until) {
+        if (fds.items[1].revents & c.POLLIN == 0 or app.confirmation != null) if (app.keys.deadline) |until| if (after_poll >= until) {
             try app.input(app.keys.expire());
         };
         if (count == 0) continue;
@@ -1534,6 +1549,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                     pane.render_pending = true;
                     if (pane.stream.handler.semantic_failure) return error.TerminalStateFailure;
                     if (app.visible(pane)) app.dirty = true;
+                    if (pane.awaiting_input_output and pane.hold_until == null) {
+                        if (pane == app.focused) app.next_frame = 0;
+                        pane.awaiting_input_output = false;
+                    }
                 }
             }
         }
