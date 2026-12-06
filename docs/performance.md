@@ -119,6 +119,21 @@ PSS 表示按比例分摊共享页面后的物理内存。后台、客户端、s
 
 会话后台持有 Linux OFD 文件锁，补全命令可以直接查询内核。使用原有协议的旧版后台仍共享 250 毫秒查询期限。
 
+## 并发读取历史与安装占用
+
+2026-12-06 在 x86_64 WSL2 Linux 上，使用 Zig 0.17.0 的默认编译模式构建基线 `f1ef9f4` 和优化版本。每次启动一个 80×24 的 Bash 会话，分离客户端后写入 10,000 行带有 Unicode 字符的文本。160 个独立的 `imx cat dev` 进程同时读取保留的 793,662 字节历史。每个进程收到输出后暂停消费其标准输出，全部就绪后采样内存，再读完所有输出并校验 SHA-256。以下为三个独立会话的测量中位数。
+
+| 实测指标 | 基线 | 优化后 |
+| --- | --- | --- |
+| 并发读取新增的后台匿名内存 | 124.48 MiB | 0.94 MiB |
+| 并发读取时的后台 PSS | 128.16 MiB | 4.42 MiB |
+| 后台与 160 个读取进程合计 PSS | 149.69 MiB | 26.75 MiB |
+| 产生历史前，分离客户端后的后台 PSS | 2.74 MiB | 2.89 MiB |
+| 全新安装目录实际分配的磁盘空间 | 3,219,456 字节 | 2,924,544 字节 |
+| 会话运行目录实际分配的磁盘空间 | 8 KiB | 8 KiB |
+
+后台让同时读取同一版本历史的客户端共用一份快照。最后一个读取进程完成或断开后释放快照。会话产生新内容或改变尺寸后，后续请求读取更新后的历史。PSS 按进程分摊共享内存页面，表中的进程合计不包含 Bash 和内核套接字缓冲。磁盘用量按文件系统实际分配的块计算，安装目录包含可执行文件、许可证和补全脚本。
+
 ## 在本机复测
 
 需要 Zig 0.17.0、uv、Python 3.12 或更新版本和 Bash。在仓库根目录执行：
@@ -159,4 +174,11 @@ TMPDIR="$PWD/work/runtime" uv run --frozen --project tests python tests/benchmar
 
 ```bash
 TMPDIR="$PWD/work/runtime" IMX_BINARY="$PWD/zig-out/bin/imx" uv run --frozen --project tests python tests/benchmark_completion.py --report work/benchmark-completion.json
+```
+
+在单独的安装目录中复测并发读取和磁盘占用，避免其他构建产物计入结果。
+
+```bash
+zig build --prefix work/footprint-install
+TMPDIR="$PWD/work/runtime" IMX_BINARY="$PWD/work/footprint-install/bin/imx" uv run --frozen --project tests python tests/benchmark_footprint.py --report work/footprint.json
 ```

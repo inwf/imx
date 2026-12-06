@@ -53,6 +53,9 @@ pub fn build(b: *std.Build) void {
     module.addOptions("build_options", options);
     module.addAnonymousImport("install.sh", .{ .root_source_file = b.path("install.sh") });
     const exe = b.addExecutable(.{ .name = "imx", .root_module = module });
+    exe.link_function_sections = true;
+    exe.link_data_sections = true;
+    exe.link_gc_sections = true;
     b.installArtifact(exe);
     for (layout.license_files) |file| {
         const source = if (std.mem.startsWith(u8, file, "third-party/")) b.fmt("licenses/{s}", .{file[12..]}) else file;
