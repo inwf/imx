@@ -40,7 +40,7 @@ def test_paused_backends_do_not_delay_healthy_sessions(sessions):
         assert all(rows[name]["STATUS"] == "unresponsive" for name in clients if name != "healthy")
         started = time.monotonic()
         names = sessions.run("__complete", "sessions", "").stdout.splitlines()
-        assert time.monotonic() - started < 0.8
+        assert time.monotonic() - started < 0.2
         assert names == sorted(clients)
 
         blocked = sessions.spawn("paused-a", initialize=False)

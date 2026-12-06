@@ -105,9 +105,19 @@ PSS 表示按比例分摊共享页面后的物理内存。后台、客户端、s
 | 健康会话响应中位数 | 1.14 毫秒 |
 | 健康会话最长响应时间 | 2.40 毫秒 |
 | 存在暂停后台时的列表查询 | 1,003 毫秒 |
-| 存在暂停后台时的名称补全 | 252 毫秒 |
 
-列表并发查询后台，共享一秒期限；名称补全共享 250 毫秒期限。结果包含命令启动和输出时间。暂停后台的列表状态为 `unresponsive`，健康后台继续提供正常信息。隔离测试还验证多个后台同时暂停时的期限、其他会话的创建和交互、后台被强制终止后的程序及历史保留，以及暂停后台的卸载。
+列表并发查询后台，共享一秒期限。结果包含命令启动和输出时间。暂停后台的列表状态为 `unresponsive`，健康后台继续提供正常信息。
+
+## 会话名称补全
+
+2026-12-06 在 x86_64 WSL2 Linux `6.18.33.2-microsoft-standard-WSL2` 上，用 Zig 0.17.0 的默认编译模式分别构建 `1822b64` 和优化后的程序。每个版本启动两个真实 Bash 会话，每种条件执行 31 次 `imx __complete sessions ''`。计时包含进程启动、读取配置、查询名称和接收完整输出，每次均校验两个候选名称及其顺序。
+
+| 后台状态 | 原版本中位数 | 优化后中位数 | 加速倍数 |
+| --- | --- | --- | --- |
+| 两个后台正常运行 | 1.296 毫秒 | 1.151 毫秒 | 1.13 倍 |
+| 其中一个后台暂停 | 251.876 毫秒 | 1.199 毫秒 | 210.01 倍 |
+
+会话后台持有 Linux OFD 文件锁，补全命令可以直接查询内核。使用原有协议的旧版后台仍共享 250 毫秒查询期限。
 
 ## 在本机复测
 
@@ -144,3 +154,9 @@ TMPDIR="$PWD/work/runtime" uv run --frozen --project tests python tests/benchmar
 ```
 
 结果写入 `work/benchmark-select.json`，同样支持 `IMX_BINARY` 和 `--report`。CPU 时间按系统时钟精度采样。
+
+对两个版本分别指定 `IMX_BINARY` 和结果文件名，即可复测名称补全。JSON 文件包含可执行文件的 SHA-256 和每次调用的耗时。
+
+```bash
+TMPDIR="$PWD/work/runtime" IMX_BINARY="$PWD/zig-out/bin/imx" uv run --frozen --project tests python tests/benchmark_completion.py --report work/benchmark-completion.json
+```

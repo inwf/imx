@@ -17,11 +17,15 @@ pub const Query = struct {
     info: ?protocol.SessionInfo = null,
     parsed: ?std.json.Parsed(protocol.SessionInfo) = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, root: *const config.Config, name: []const u8, request: []const u8) !Query {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, root: *const config.Config, name: []const u8, request: []const u8, names_only: bool) !Query {
         var query: Query = .{ .name = name };
         errdefer query.deinit(allocator);
         var endpoint = (try root.session(io, name, false)) orelse return error.SessionNotFound;
         defer endpoint.deinit();
+        if (names_only and try endpoint.hasLiveSession()) {
+            query.state = .running;
+            return query;
+        }
         query.fd = try sys.check(c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_NONBLOCK | c.SOCK_CLOEXEC, 0), "socket(session query)");
         var address = endpoint.address();
         if (c.connect(query.fd, @ptrCast(&address), @sizeOf(c.struct_sockaddr_un)) < 0) {
@@ -148,7 +152,7 @@ pub fn list(allocator: std.mem.Allocator, io: std.Io, root: *const config.Config
     const deadline = try sys.monotonicMilliseconds() + @as(i64, if (prefix != null) 250 else 1000);
     for (available) |name| {
         if (prefix) |value| if (!std.mem.startsWith(u8, name, value)) continue;
-        var query = Query.init(memory, io, root, name, request) catch |err| switch (err) {
+        var query = Query.init(memory, io, root, name, request, prefix != null) catch |err| switch (err) {
             error.SessionNotFound => continue,
             else => return err,
         };

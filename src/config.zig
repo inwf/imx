@@ -94,6 +94,18 @@ pub const Config = struct {
         _ = try sys.check(c.flock(self.lock_fd, c.LOCK_UN), "flock(unlock)");
     }
 
+    // 第一个字节的 OFD 记录锁随后台文件描述符关闭而释放，与启动时使用的 flock 独立。
+    pub fn markSessionLive(self: *const Config, live: bool) !void {
+        var record: c.struct_flock = .{ .l_type = if (live) c.F_RDLCK else c.F_UNLCK, .l_whence = c.SEEK_SET, .l_start = 0, .l_len = 1, .l_pid = 0 };
+        _ = try sys.check(c.fcntl(self.lock_fd, c.F_OFD_SETLK, &record), "fcntl(session lifetime)");
+    }
+
+    pub fn hasLiveSession(self: *const Config) !bool {
+        var record: c.struct_flock = .{ .l_type = c.F_WRLCK, .l_whence = c.SEEK_SET, .l_start = 0, .l_len = 1, .l_pid = 0 };
+        _ = try sys.check(c.fcntl(self.lock_fd, c.F_OFD_GETLK, &record), "fcntl(query session lifetime)");
+        return record.l_type == c.F_RDLCK and record.l_pid == -1;
+    }
+
     pub fn address(self: *const Config) c.struct_sockaddr_un {
         var result: c.struct_sockaddr_un = std.mem.zeroes(c.struct_sockaddr_un);
         result.sun_family = c.AF_UNIX;

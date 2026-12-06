@@ -309,7 +309,7 @@ OSC 8 hyperlinks remain clickable in split panes, zoomed panes, retained history
 | Zsh   | `.zshrc` and `.zlogin` in `$ZDOTDIR`, or in `$HOME` when it is unset | `share/zsh/site-functions/_imx` and `share/zsh/vendor-completions/_imx` |
 | Fish  | `$XDG_CONFIG_HOME/fish/config.fish`, or `~/.config/fish/config.fish` | `share/fish/vendor_completions.d/imx.fish`                   |
 
-The integration scripts and the record of edited files live in `~/.local/state/imx/shell/`. `imx attach` adds or removes only the marked block in each startup file and leaves your other content in place; a block that was edited by hand is reported instead of changed. Completion for `attach`, `read`, `cat`, and `kill` queries the current session backends concurrently on every Tab press, with a shared 250 ms deadline. New and removed sessions appear immediately, and names from unresponsive backends remain available.
+The integration scripts and the record of edited files live in `~/.local/state/imx/shell/`. `imx attach` adds or removes only the marked block in each startup file and leaves your other content in place; a block that was edited by hand is reported instead of changed. On each Tab press, session name completion checks a file lock held by each live session backend. Names remain available while a backend is paused, and the kernel releases its lock when it exits. Older backends are queried through their existing protocol.
 
 ### Runtime directory
 
@@ -368,7 +368,7 @@ Measured on 2026-11-01 with the development build supporting independent session
 
 The table totals all imx backends; shells and session programs consume additional memory. A connected client with one pane used about 2.19 MiB PSS across its manager and connection process. Two panes attached to separate sessions in a 100×30 terminal used about 4.07 MiB across three client processes. The static executable was about 2.67 MiB. Generating and processing 500,000 lines of output (about 3.89 MB) took about 0.55 s, using about 0.24 s of backend CPU time. Backend CPU time did not increase across the 5-second idle samples in each row above; the two-pane client also recorded no CPU time increase during its idle sample.
 
-With another session producing continuous output, 100 commands in a healthy session had a median response time of 1.00 ms and a maximum of 2.10 ms. With a paused backend, a list query took about 1,003 ms and completion took about 252 ms. Resource usage depends on the system, terminal size, and session contents.
+With another session producing continuous output, 100 commands in a healthy session had a median response time of 1.00 ms and a maximum of 2.10 ms. With a paused backend, a list query took about 1,003 ms. In a separate two-session benchmark, median name completion time over 31 invocations was 1.15 ms with both backends running and 1.20 ms with one paused (previously 1.30 ms and 251.88 ms, respectively).
 
 See the [performance guide](docs/performance.md) for the measurement environment, capacity limits, and instructions for measuring on your own machine.
 

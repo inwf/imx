@@ -79,7 +79,7 @@ const Selector = struct {
             directory.refresh_pending = true;
             return;
         }
-        directory.query = sessions.Query.init(self.allocator, self.io, self.root, self.names[index], "{}") catch |err| switch (err) {
+        directory.query = sessions.Query.init(self.allocator, self.io, self.root, self.names[index], "{}", false) catch |err| switch (err) {
             error.SessionNotFound => {
                 try self.setDirectory(directory, "Unavailable");
                 return;
