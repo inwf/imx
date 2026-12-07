@@ -441,6 +441,25 @@ def test_select_cancel_during_directory_query(sessions):
         os.kill(backend, signal.SIGCONT)
 
 
+def test_select_recovers_directory_after_idle_backend_resumes(sessions):
+    session = sessions.spawn("alpha")
+    sessions.command(session, "cd /; printf 'IDLE_PREVIEW\\n'")
+    backend = psutil.Process(int(sessions.sessions()[0]["PID"])).parent()
+    backend.suspend()
+    try:
+        terminal = selector(sessions)
+        terminal.visible("Preview is not responding.")
+        terminal.wait(lambda: terminal.screen.display[1].rstrip().endswith("Unavailable"))
+        picker = psutil.Process(terminal.child.pid)
+        sessions.wait(lambda: len(picker.net_connections(kind="unix")) == 1)
+    finally:
+        backend.resume()
+    terminal.visible("IDLE_PREVIEW")
+    column = terminal.screen.display[0].index("Directory")
+    terminal.wait(lambda: terminal.screen.display[1][column:].rstrip() == "/")
+    cancel(terminal)
+
+
 def test_select_idle_uses_no_repeated_frames_or_polling(sessions):
     session = sessions.spawn("dev")
     sessions.command(session, "printf '\\033[2J\\033[HIDLE_VIEW\\n'")

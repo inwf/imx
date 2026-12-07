@@ -83,7 +83,7 @@ const Selector = struct {
         }
         directory.query = sessions.Query.init(self.allocator, self.io, self.root, self.names[index], "{}", false) catch |err| switch (err) {
             error.SessionNotFound => {
-                try self.setDirectory(directory, "Unavailable");
+                try self.setDirectory(directory, null);
                 return;
             },
             else => return err,
@@ -91,9 +91,9 @@ const Selector = struct {
         directory.deadline = try sys.monotonicMilliseconds() + 1000;
     }
 
-    fn setDirectory(self: *Selector, directory: *Directory, path: []const u8) !void {
-        if (directory.path) |previous| if (std.mem.eql(u8, previous, path)) return;
-        const copy = try self.allocator.dupe(u8, path);
+    fn setDirectory(self: *Selector, directory: *Directory, path: ?[]const u8) !void {
+        if (path) |value| if (directory.path) |previous| if (std.mem.eql(u8, previous, value)) return;
+        const copy = if (path) |value| try self.allocator.dupe(u8, value) else null;
         if (directory.path) |previous| self.allocator.free(previous);
         directory.path = copy;
         self.dirty = true;
@@ -103,7 +103,7 @@ const Selector = struct {
     fn finishDirectories(self: *Selector, now: i64) !void {
         for (self.directories, 0..) |*directory, index| if (directory.query) |*query| {
             if (query.state == .pending and now < directory.deadline.?) continue;
-            try self.setDirectory(directory, if (query.info) |info| info.directory else "Unavailable");
+            try self.setDirectory(directory, if (query.info) |info| info.directory else null);
             query.deinit(self.allocator);
             directory.query = null;
             directory.deadline = null;
@@ -259,7 +259,7 @@ const Selector = struct {
                     self.message = null;
                     self.initial_deadline = null;
                     self.next_request = try sys.monotonicMilliseconds() + frame_interval_ms;
-                    if (!first) try self.requestDirectory(self.selected);
+                    if (!first or self.directories[self.selected].path == null) try self.requestDirectory(self.selected);
                     self.dirty = true;
                 },
                 .failure => {
@@ -382,7 +382,8 @@ const Selector = struct {
             printClipped(label.child(.{ .x_off = 2 }), name, style);
             if (show_directory) {
                 const directory = window.child(.{ .x_off = directory_col, .y_off = row, .height = 1 });
-                printClipped(directory, self.directories[index].path orelse "Loading...", style);
+                const entry = self.directories[index];
+                printClipped(directory, entry.path orelse if (entry.query != null) "Loading..." else "Unavailable", style);
             }
         }
         if (self.previewRect()) |rect| {

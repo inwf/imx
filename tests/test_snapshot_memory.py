@@ -57,6 +57,9 @@ def snapshot_cycles(sessions, operation, cycles, sample_every=25):
     child.send("\x1b\\")
     child.expect(pexpect.EOF)
     child.close()
+    # 客户端断开后，后台只保留监听套接字。
+    sessions.wait(lambda: len(backend.net_connections(kind="unix")) == 1)
+    idle_fds = backend.num_fds()
     if operation == "disconnect":
         (sessions.path / "start-history").touch()
 
@@ -73,7 +76,7 @@ def snapshot_cycles(sessions, operation, cycles, sample_every=25):
     for cycle in range(cycles + 1):
         if cycle % sample_every == 0 or cycle == cycles:
             assert sessions.run("cat", "dev").stdout == expected
-            sessions.wait(lambda: backend.num_fds() == 10)
+            sessions.wait(lambda: backend.num_fds() == idle_fds)
             samples.append({"cycle": cycle, "rss": backend.memory_info().rss,
                             "fds": backend.num_fds(), "cpu": sum(backend.cpu_times()[:2]),
                             "time": time.monotonic(), "history_bytes": len(expected.encode())})
@@ -95,6 +98,7 @@ def snapshot_cycles(sessions, operation, cycles, sample_every=25):
                 connection.connect(str(sessions.runtime / "session-dev.sock"))
                 connection.sendall(struct.pack("<IHH", 3, 3, 1) + b"dev")
                 assert connection.recv(8, socket.MSG_WAITALL) == struct.pack("<IHH", 0, 9, 1)
+        sessions.wait(lambda: backend.num_fds() == idle_fds)
     return samples
 
 
