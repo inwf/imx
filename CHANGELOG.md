@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.4 (2026-12-07)
+
+### Performance
+
+- Dragging a pane separator now applies the latest mouse position from each input read. In a 100×30 Bash terminal, median time to display the final position of 256 queued motion reports fell from 596.582 to 3.227 ms. A single motion report still took about 2.9 ms.
+- Alt+Z redraws less of the screen when zooming a pane or restoring the split layout. In a 160×40 idle Bash terminal, median zoom latency fell from 1.521 to 1.053 ms and restore latency from 1.561 to 1.106 ms. With 1,000 lines of prior output, zoom latency fell from 3.657 to 3.167 ms and restore latency from 3.587 to 3.072 ms.
+
 ## 0.21.3 (2026-12-07)
 
 ### Performance
