@@ -510,16 +510,18 @@ def test_select_continuous_output_limits_frames_and_memory(sessions, record_prop
     cancel(terminal)
 
 
-def test_select_large_rgb_frame_is_fully_delivered(sessions):
-    session = sessions.spawn("colors", rows=160, cols=320)
+@pytest.mark.parametrize("rows", [110, 160])
+def test_select_large_rgb_frame_is_fully_delivered(sessions, rows):
+    session = sessions.spawn("colors", rows=rows, cols=320)
     sessions.command(session, f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'tests/select_output.py'))} --colors")
-    terminal = selector(sessions, rows=160, cols=320)
+    terminal = selector(sessions, rows=rows, cols=320)
     terminal.child.expect_exact("COLOR_GRID")
+    assert "\x1b[38:2:20:10:30mX" not in terminal.child.before
     terminal.child.expect_exact("\x1b[?2026l")
     frame = terminal.child.before
     assert len(frame) > 256 * 1024
     assert "\x1b[38:2:20:10:30mX" in frame
-    assert "\x1b[38:2:61:154:215mX" in frame
+    assert f"\x1b[38:2:61:{rows - 6}:{61 + rows - 6}mX" in frame
     cancel(terminal)
 
 

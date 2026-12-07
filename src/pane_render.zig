@@ -107,7 +107,7 @@ pub const Cache = struct {
     }
 };
 
-fn drawBorder(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8) void {
+pub fn drawBorder(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8) void {
     const border: vaxis.Style = .{ .fg = if (selected) focused_border_color else .{ .index = 8 }, .bold = selected };
     const horizontal: []const u8 = if (zoomed) "═" else "─";
     const vertical: []const u8 = if (zoomed) "║" else "│";

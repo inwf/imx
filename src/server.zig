@@ -279,7 +279,7 @@ const Server = struct {
     fn finishSession(self: *Server, session: *Session, terminate: bool) !void {
         if (terminate) try terminateSession(session.pid);
         session.invalidateHistory();
-        try self.cfg.markSessionLive(false);
+        self.cfg.releaseLiveSession();
         std.debug.assert(self.sessions.remove(session.name));
         for (session.clients.items) |client| {
             client.session = null;
@@ -315,6 +315,8 @@ const Server = struct {
         errdefer term.deinit(self.allocator);
         const session_identity = try identity.Identity.create(self.io, self.cfg.dir_fd, name);
         errdefer session_identity.remove(self.cfg.dir_fd);
+        try self.cfg.markSessionLive();
+        errdefer self.cfg.releaseLiveSession();
         const process = try spawnShell(self.allocator, self.cfg, name, &session_identity.id, cwd, shell, environment, size);
         session.* = .{
             .name = saved_name,
@@ -331,8 +333,6 @@ const Server = struct {
         session.stream.handler.effects.write_pty = &writePty;
         session.stream.handler.effects.device_attributes = &deviceAttributes;
         session.id = try self.add(session.fd, .{ .session = session });
-        try self.cfg.markSessionLive(true);
-        errdefer self.cfg.markSessionLive(false) catch @panic("failed to release session lifetime lock");
         try self.sessions.put(session.name, session);
         return session;
     }
@@ -376,7 +376,7 @@ const Server = struct {
         try session.identity.prepare(self.cfg.dir_fd, name);
         defer session.identity.cancel(self.cfg.dir_fd);
         if (c.unlinkat(target.dir_fd, target.socket_name, 0) < 0 and c.__errno_location().* != c.ENOENT) return sys.failure("unlink(stale rename target)");
-        try target.markSessionLive(true);
+        try target.markSessionLive();
         const result = std.os.linux.renameat2(self.cfg.dir_fd, self.cfg.socket_name, target.dir_fd, target.socket_name, .{ .NOREPLACE = true });
         const rename_error = std.os.linux.errno(result);
         if (rename_error != .SUCCESS) {

@@ -1,3 +1,4 @@
+import fcntl
 import re
 
 import pexpect
@@ -51,6 +52,13 @@ def test_completion_queries_return_current_filtered_names(sessions):
     path.write_text("[completion]\nenabled = false\n")
     assert sessions.run("__complete", "commands", "").stdout == ""
     assert sessions.run("__complete", "sessions", "").stdout == ""
+
+
+def test_live_session_leaves_startup_file_available_for_record_locking(sessions):
+    sessions.spawn("dev")
+    with (sessions.runtime / "session-dev.lock").open("r+") as startup:
+        fcntl.lockf(startup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert sessions.run("__complete", "sessions", "").stdout == "dev\n"
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])

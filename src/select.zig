@@ -55,6 +55,7 @@ const Selector = struct {
     dirty: bool = true,
     repaint: bool = true,
     preview_dirty: bool = false,
+    preview_ready: bool = false,
     scroll_delta: i32 = 0,
     scroll_changed: bool = false,
     scrolling: bool = false,
@@ -183,6 +184,7 @@ const Selector = struct {
 
     fn preview(self: *Selector) !void {
         self.preview_dirty = false;
+        self.preview_ready = false;
         self.next_draw = null;
         self.disconnect();
         self.message = null;
@@ -249,7 +251,8 @@ const Selector = struct {
                 .done => {
                     if (message.payload.len != 0) return error.InvalidMessage;
                     if (self.stream.handler.semantic_failure) return error.TerminalStateFailure;
-                    const first = self.initial_deadline != null;
+                    const first = !self.preview_ready;
+                    self.preview_ready = true;
                     if (self.message != null or self.scroll_feedback_pending) self.next_draw = null;
                     if (self.message != null) self.repaint = true;
                     self.scroll_feedback_pending = false;
@@ -383,8 +386,13 @@ const Selector = struct {
             }
         }
         if (self.previewRect()) |rect| {
-            try self.state.update(self.allocator, &self.term);
-            try render.draw(self.allocator, &self.cache, &self.vx.screen, &self.term, &self.state, rect, .{ 0, 0 }, false, false, .default, self.selectedName() orelse "Preview", self.repaint);
+            const title = self.selectedName() orelse "Preview";
+            if (self.preview_ready) {
+                try self.state.update(self.allocator, &self.term);
+                try render.draw(self.allocator, &self.cache, &self.vx.screen, &self.term, &self.state, rect, .{ 0, 0 }, false, false, .default, title, self.repaint);
+            } else {
+                render.drawBorder(&self.vx.screen, rect, .{ 0, 0 }, false, false, .default, title);
+            }
             if (self.message) |message| _ = window.printSegment(.{ .text = message }, .{ .row_offset = rect.y + 1, .col_offset = 1, .wrap = .none });
         }
         if (self.names.len == 0 and self.size.rows > 1) _ = window.printSegment(.{ .text = "No sessions." }, .{ .row_offset = 1, .wrap = .none });

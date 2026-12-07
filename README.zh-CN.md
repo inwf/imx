@@ -312,7 +312,7 @@ imx reload
 
 ### 运行目录
 
-运行目录按以下顺序选择：`$IMX_DIR`、`$XDG_RUNTIME_DIR/imx`、`~/.local/state/imx/run`。该目录仅属于当前用户（权限 `0700`），各个后台使用 `SO_PEERCRED` 检查连接用户。每个会话在该目录中拥有 `session-<name>.sock`、`session-<name>.lock` 和 `session-<name>.log`，日志记录对应后台的错误。
+运行目录按以下顺序选择：`$IMX_DIR`、`$XDG_RUNTIME_DIR/imx`、`~/.local/state/imx/run`。该目录仅属于当前用户（权限 `0700`），各个后台使用 `SO_PEERCRED` 检查连接用户。每个会话在该目录中拥有套接字 `session-<name>.sock`、启动锁文件 `session-<name>.lock` 和后台错误日志 `session-<name>.log`。会话运行期间，后台在独立文件 `session-<name>.live` 上持有记录锁。
 
 | 变量              | 用途                                                         |
 | ----------------- | ------------------------------------------------------------ |

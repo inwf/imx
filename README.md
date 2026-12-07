@@ -313,7 +313,7 @@ The integration scripts and the record of edited files live in `~/.local/state/i
 
 ### Runtime directory
 
-The runtime directory is chosen in this order: `$IMX_DIR`, then `$XDG_RUNTIME_DIR/imx`, then `~/.local/state/imx/run`. It is private to the current user (mode `0700`), and each backend verifies connecting processes with `SO_PEERCRED`. Each session has `session-<name>.sock`, `session-<name>.lock`, and `session-<name>.log` files in that directory. The log records errors from that session's backend.
+The runtime directory is chosen in this order: `$IMX_DIR`, then `$XDG_RUNTIME_DIR/imx`, then `~/.local/state/imx/run`. It is private to the current user (mode `0700`), and each backend verifies connecting processes with `SO_PEERCRED`. Each session has a socket (`session-<name>.sock`), a startup lock (`session-<name>.lock`), and a backend error log (`session-<name>.log`). The backend holds a lock on a separate file, `session-<name>.live`, while the session is running.
 
 | Variable          | Purpose                                                      |
 | ----------------- | ------------------------------------------------------------ |

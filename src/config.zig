@@ -12,6 +12,7 @@ pub const Config = struct {
     log_name: [:0]u8,
     dir_fd: c_int,
     lock_fd: c_int,
+    live_fd: ?c_int = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) !Config {
         const path = try runtimePath(allocator);
@@ -56,21 +57,15 @@ pub const Config = struct {
         defer if (!initialized) allocator.free(log_name);
         const socket_path = try std.fmt.allocPrintSentinel(allocator, "/proc/self/fd/{d}/{s}", .{ dir_fd, socket_name }, 0);
         defer if (!initialized) allocator.free(socket_path);
-        var stat = try sys.stat(dir_fd);
+        const stat = try sys.stat(dir_fd);
         if (stat.uid != c.getuid() or stat.mode & 0o077 != 0) return error.UnsafeRuntimeDirectory;
-        const lock_fd = c.openat(dir_fd, lock_name, c.O_RDWR | c.O_NOFOLLOW | c.O_CLOEXEC | @as(c_int, if (create) c.O_CREAT else 0), @as(c_uint, 0o600));
-        if (lock_fd < 0) {
-            if (!create and c.__errno_location().* == c.ENOENT) return null;
-            return sys.failure("open(startup lock)");
-        }
-        defer if (!initialized) sys.close(lock_fd);
-        stat = try sys.stat(lock_fd);
-        if (stat.uid != c.getuid() or stat.mode & 0o077 != 0 or stat.mode & c.S_IFMT != c.S_IFREG or stat.nlink != 1) return error.UnsafeLockFile;
+        const lock_fd = (try openLockFile(dir_fd, lock_name, create)) orelse return null;
         initialized = true;
         return .{ .allocator = allocator, .path = path, .socket_path = socket_path, .session_name = session_name, .socket_name = socket_name, .lock_name = lock_name, .log_name = log_name, .dir_fd = dir_fd, .lock_fd = lock_fd };
     }
 
     pub fn deinit(self: *Config) void {
+        self.releaseLiveSession();
         sys.close(self.lock_fd);
         sys.close(self.dir_fd);
         self.allocator.free(self.path);
@@ -94,15 +89,46 @@ pub const Config = struct {
         _ = try sys.check(c.flock(self.lock_fd, c.LOCK_UN), "flock(unlock)");
     }
 
-    // 第一个字节的 OFD 记录锁随后台文件描述符关闭而释放，与启动时使用的 flock 独立。
-    pub fn markSessionLive(self: *const Config, live: bool) !void {
-        var record: c.struct_flock = .{ .l_type = if (live) c.F_RDLCK else c.F_UNLCK, .l_whence = c.SEEK_SET, .l_start = 0, .l_len = 1, .l_pid = 0 };
-        _ = try sys.check(c.fcntl(self.lock_fd, c.F_OFD_SETLK, &record), "fcntl(session lifetime)");
+    fn openLockFile(directory: c_int, name: [:0]const u8, create: bool) !?c_int {
+        const fd = c.openat(directory, name, c.O_RDWR | c.O_NOFOLLOW | c.O_CLOEXEC | @as(c_int, if (create) c.O_CREAT else 0), @as(c_uint, 0o600));
+        if (fd < 0) {
+            if (!create and c.__errno_location().* == c.ENOENT) return null;
+            return sys.failure("open(lock file)");
+        }
+        errdefer sys.close(fd);
+        const stat = try sys.stat(fd);
+        if (stat.uid != c.getuid() or stat.mode & 0o077 != 0 or stat.mode & c.S_IFMT != c.S_IFREG or stat.nlink != 1) return error.UnsafeLockFile;
+        return fd;
+    }
+
+    pub fn liveFileName(self: *const Config, buffer: []u8) ![:0]u8 {
+        return std.fmt.bufPrintSentinel(buffer, "session-{s}.live", .{self.session_name.?}, 0);
+    }
+
+    fn openLiveFile(self: *const Config, create: bool) !?c_int {
+        var buffer: [std.fs.max_name_bytes]u8 = undefined;
+        return openLockFile(self.dir_fd, try self.liveFileName(&buffer), create);
+    }
+
+    pub fn markSessionLive(self: *Config) !void {
+        std.debug.assert(self.live_fd == null);
+        const fd = (try self.openLiveFile(true)).?;
+        errdefer sys.close(fd);
+        var record: c.struct_flock = .{ .l_type = c.F_RDLCK, .l_whence = c.SEEK_SET, .l_start = 0, .l_len = 1, .l_pid = 0 };
+        _ = try sys.check(c.fcntl(fd, c.F_OFD_SETLK, &record), "fcntl(session lifetime)");
+        self.live_fd = fd;
+    }
+
+    pub fn releaseLiveSession(self: *Config) void {
+        if (self.live_fd) |fd| sys.close(fd);
+        self.live_fd = null;
     }
 
     pub fn hasLiveSession(self: *const Config) !bool {
+        const fd = (try self.openLiveFile(false)) orelse return false;
+        defer sys.close(fd);
         var record: c.struct_flock = .{ .l_type = c.F_WRLCK, .l_whence = c.SEEK_SET, .l_start = 0, .l_len = 1, .l_pid = 0 };
-        _ = try sys.check(c.fcntl(self.lock_fd, c.F_OFD_GETLK, &record), "fcntl(query session lifetime)");
+        _ = try sys.check(c.fcntl(fd, c.F_OFD_GETLK, &record), "fcntl(query session lifetime)");
         return record.l_type == c.F_RDLCK and record.l_pid == -1;
     }
 
