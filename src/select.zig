@@ -191,17 +191,10 @@ const Selector = struct {
         self.dirty = true;
         self.repaint = true;
         self.stream.nextSlice("\x1bc");
-        const name = self.selectedName() orelse return;
+        if (self.selectedName() == null) return;
         try self.requestDirectory(self.selected);
         const rect = self.previewRect() orelse return;
         try self.term.resize(self.allocator, .{ .cols = rect.width - 2, .rows = rect.height - 2 });
-        self.fd = connection.openExistingNonblocking(self.io, self.root, name) catch |err| switch (err) {
-            error.SessionNotFound, error.BackendTimeout => {
-                self.message = @errorName(err);
-                return;
-            },
-            else => return err,
-        };
         self.message = "Loading preview...";
         const now = try sys.monotonicMilliseconds();
         self.initial_deadline = now + 1000;
@@ -211,6 +204,15 @@ const Selector = struct {
     }
 
     fn requestPreview(self: *Selector) !void {
+        if (self.fd < 0) {
+            self.fd = connection.openExistingNonblocking(self.io, self.root, self.selectedName().?) catch |err| switch (err) {
+                error.SessionNotFound, error.BackendTimeout => {
+                    self.next_request = try sys.monotonicMilliseconds() + frame_interval_ms;
+                    return;
+                },
+                else => return err,
+            };
+        }
         const payload = try std.json.Stringify.valueAlloc(self.allocator, protocol.PreviewOptions{
             .name = self.selectedName().?,
             .size = .{ .rows = self.term.rows, .cols = self.term.cols },
@@ -263,6 +265,13 @@ const Selector = struct {
                     self.dirty = true;
                 },
                 .failure => {
+                    // 套接字可能先于首次 attach 出现；在首次预览期限内重新连接。
+                    if (std.mem.eql(u8, message.payload, "SessionNotFound")) if (self.initial_deadline) |deadline| {
+                        self.disconnect();
+                        self.initial_deadline = deadline;
+                        self.next_request = try sys.monotonicMilliseconds() + frame_interval_ms;
+                        return;
+                    };
                     self.message = if (std.mem.eql(u8, message.payload, "SessionNotFound")) "Session ended." else if (self.scrolling) "Preview scrolling unsupported by this session's backend." else "Preview unsupported by this session's backend.";
                     self.disconnect();
                     self.dirty = true;
@@ -440,6 +449,7 @@ const Selector = struct {
             };
             if (self.initial_deadline) |deadline| if (now >= deadline) {
                 self.message = "Preview is not responding.";
+                if (self.fd < 0) self.next_request = null;
                 self.initial_deadline = null;
                 self.dirty = true;
                 self.repaint = true;

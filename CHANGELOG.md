@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.21.2 (2026-12-07)
+## 0.21.3 (2026-12-07)
 
 ### Performance
 
@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Opening the selector while a session is starting now retries its first preview if the socket appears before the backend registers the session.
 - The session selector displays the first preview after the complete snapshot arrives and refreshes the working directory when an idle backend responds after a timeout.
 - Session completion uses a separate file for its lifetime lock, keeping the startup lock available on filesystems that implement `flock` with record locks.
 
