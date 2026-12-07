@@ -13,7 +13,7 @@ pub const Rect = struct {
     }
 };
 
-fn color(value: vt.Style.Color, palette: vt.color.Palette, default: ?vt.color.RGB) vaxis.Color {
+fn color(value: vt.Style.Color, palette: *const vt.color.Palette, default: ?vt.color.RGB) vaxis.Color {
     const rgb = switch (value) {
         .none => default orelse return .default,
         .palette => |index| if (std.meta.eql(palette[index], vt.color.default[index])) return .{ .index = index } else palette[index],
@@ -146,14 +146,19 @@ const ascii_bytes: [128]u8 = blk: {
     break :blk bytes;
 };
 
-pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, term: *vt.Terminal, snapshot: *State, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8, force: bool) !void {
+pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, term: *vt.Terminal, snapshot: *State, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8, screen_cleared: bool) !void {
     const state = &snapshot.render;
     const foreground = term.colors.foreground.get();
     const background = term.colors.background.get();
     const reverse = term.modes.get(.reverse_colors);
-    const full = force or state.dirty == .full or cache.rows.items.len != state.row_data.len or cache.columns != state.cols or
+    const plain_style: vaxis.Style = .{
+        .fg = if (foreground) |rgb| .{ .rgb = .{ rgb.r, rgb.g, rgb.b } } else .default,
+        .bg = if (background) |rgb| .{ .rgb = .{ rgb.r, rgb.g, rgb.b } } else .default,
+        .reverse = reverse,
+    };
+    const full = screen_cleared or state.dirty == .full or cache.rows.items.len != state.row_data.len or cache.columns != state.cols or
         !std.meta.eql(cache.foreground, foreground) or !std.meta.eql(cache.background, background) or cache.reverse != reverse;
-    if (full) for (0..rect.height - 2) |y| clearRow(screen, rect, offset, y);
+    if (full and !screen_cleared) for (0..rect.height - 2) |y| clearRow(screen, rect, offset, y);
     if (full or cache.selected != selected or cache.zoomed != zoomed or !std.meta.eql(cache.border_color, focused_border_color) or !std.mem.eql(u8, cache.title[0..cache.title_len], title)) {
         @memcpy(cache.title[0..title.len], title);
         cache.title_len = title.len;
@@ -174,22 +179,34 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
         if (!full and !source.dirty and row.id != null and row.id.?.eql(id)) continue;
         if (!full) clearRow(screen, rect, offset, y);
         const cells = source.cells;
-        const visible = @min(cells.len, rect.width - 2);
+        var visible = @min(cells.len, rect.width - 2);
+        const raw = cells.items(.raw);
+        // 行已经清空，默认颜色下无需再写入行尾的空白单元。
+        if (foreground == null and background == null and !reverse and source.selection == null) {
+            while (visible > 0 and raw[visible - 1].isZero()) visible -= 1;
+        }
         var capacity: usize = 0;
-        for (0..visible) |x| {
-            const cell = cells.get(x);
-            if (cell.raw.content_tag == .codepoint_grapheme) {
-                capacity += (cell.grapheme.len + 1) * 4;
-            } else if (cell.raw.codepoint() >= ascii_bytes.len) capacity += 4;
+        for (raw[0..visible], 0..) |cell, x| {
+            if (cell.content_tag == .codepoint_grapheme) {
+                capacity += (cells.items(.grapheme)[x].len + 1) * 4;
+            } else if (cell.codepoint() >= ascii_bytes.len) capacity += 4;
         }
         row.text.clearRetainingCapacity();
         try row.text.ensureTotalCapacity(allocator, capacity);
         const links = snapshot.rows.items[y];
         var link_index: usize = 0;
-        for (0..visible) |x| {
+        for (raw[0..visible], 0..) |raw_cell, x| {
+            if (raw_cell.wide == .spacer_tail or raw_cell.wide == .spacer_head) continue;
+            const cp = raw_cell.codepoint();
+            const sx = @as(i32, rect.x) + 1 + @as(i32, @intCast(x)) - offset[0];
+            const sy = @as(i32, rect.y) + 1 + @as(i32, @intCast(y)) - offset[1];
+            if (raw_cell.content_tag == .codepoint and raw_cell.style_id == 0 and raw_cell.wide == .narrow and
+                cp < ascii_bytes.len and source.selection == null and links.links.items.len == 0)
+            {
+                put(screen, sx, sy, .{ .char = .{ .grapheme = ascii_bytes[cp..][0..1] }, .style = plain_style });
+                continue;
+            }
             const cell = cells.get(x);
-            if (cell.raw.wide == .spacer_tail or cell.raw.wide == .spacer_head) continue;
-            const cp = cell.raw.codepoint();
             const bytes = if (cp < ascii_bytes.len and cell.raw.content_tag != .codepoint_grapheme) ascii_bytes[cp..][0..1] else blk: {
                 const start = row.text.items.len;
                 try codepoint(&row.text, cp);
@@ -204,8 +221,6 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
             }
             const width: u8 = if (cell.raw.wide == .wide) 2 else 1;
             const highlighted = if (source.selection) |range| x >= range[0] and x <= range[1] else false;
-            const sx = @as(i32, rect.x) + 1 + @as(i32, @intCast(x)) - offset[0];
-            const sy = @as(i32, rect.y) + 1 + @as(i32, @intCast(y)) - offset[1];
             while (link_index < links.links.items.len and links.links.items[link_index].end <= x) link_index += 1;
             const link: vaxis.Cell.Hyperlink = if (link_index < links.links.items.len and links.links.items[link_index].first <= x) blk: {
                 const range = links.links.items[link_index];
@@ -215,9 +230,9 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
                 .char = .{ .grapheme = bytes, .width = width },
                 .link = link,
                 .style = .{
-                    .fg = color(style.fg_color, state.colors.palette, foreground),
-                    .bg = color(style.bg_color, state.colors.palette, background),
-                    .ul = color(style.underline_color, state.colors.palette, null),
+                    .fg = color(style.fg_color, &state.colors.palette, foreground),
+                    .bg = color(style.bg_color, &state.colors.palette, background),
+                    .ul = color(style.underline_color, &state.colors.palette, null),
                     .bold = style.flags.bold,
                     .dim = style.flags.faint,
                     .italic = style.flags.italic,
