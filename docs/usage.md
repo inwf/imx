@@ -320,7 +320,7 @@ detach = { key = 'x', ctrl = true }
 
 安装脚本和源码编译都会提供 Bash、Zsh 和 Fish 补全文件。输入 `imx a` 后按下 Tab，可以补全为 `imx attach `。随后按下 Tab，有多个会话时会显示会话列表；输入名称前缀后再次按下 Tab，唯一匹配时会补全完整名称。只有一个候选时会直接补全，多个候选共享的名称前缀由 shell 补全。
 
-`attach`、`read`、`cat`、`kill` 和 `rename` 的首个参数支持会话名称补全。每次补全都并发查询当前用户所选运行目录中的独立后台，共享 250 毫秒查询期限。新增、重命名和删除会话会即时反映到候选中，无响应后台的会话名称仍然保留。候选按会话名称排序，名称查询独立于 `CREATED` 的显示格式。
+`attach`、`read`、`cat`、`kill` 和 `rename` 的首个参数支持会话名称补全。每次补全都会读取当前运行目录，检查匹配名称的会话后台是否持有文件锁。新增、重命名和删除会话会即时反映到候选中，暂停后台的会话名称仍然保留。旧版后台使用原有查询协议，共享 250 毫秒查询期限。候选按会话名称排序，名称查询独立于 `CREATED` 的显示格式。
 
 帮助和版本选项也支持补全，例如 `imx --ver`、`imx attach --he`。`imx help at` 可以补全命令名称；`imx attach -- -d` 可以补全以连字符开头的会话名称。
 
@@ -418,7 +418,7 @@ imx cat dev
 2. `$XDG_RUNTIME_DIR/imx`。
 3. `$HOME/.local/state/imx/run`。
 
-运行目录需要属于当前用户，权限为 `0700`。Unix socket 使用 `SO_PEERCRED` 检查连接用户。每个会话拥有 `session-<name>.sock`、`session-<name>.lock` 和 `session-<name>.log`，日志记录对应后台的错误。相同名称的并发创建请求通过对应启动锁合并到同一个后台。正常退出时删除 socket，启动锁和日志保留至卸载；异常退出遗留的 socket 会在重新创建该名称的会话时清理。
+运行目录需要属于当前用户，权限为 `0700`。Unix socket 使用 `SO_PEERCRED` 检查连接用户。每个会话拥有 `session-<name>.sock`、启动锁文件 `session-<name>.lock` 和后台错误日志 `session-<name>.log`。相同名称的并发创建请求通过启动锁合并到同一个后台。会话运行期间，后台在独立文件 `session-<name>.live` 上持有记录锁，补全命令通过查询这把锁判断会话是否存活。正常退出时删除 socket，两个锁文件和日志保留至卸载。异常退出遗留的 socket 会在重新创建该名称的会话时清理。
 
 `$HOME/.local/state/imx/paths/` 记录使用过的运行目录。状态目录中的 `lifecycle.lock`、运行目录中的启动锁和可执行文件上的锁负责同步启动与卸载。
 

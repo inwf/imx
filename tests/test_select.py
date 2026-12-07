@@ -441,6 +441,25 @@ def test_select_cancel_during_directory_query(sessions):
         os.kill(backend, signal.SIGCONT)
 
 
+def test_select_recovers_directory_after_idle_backend_resumes(sessions):
+    session = sessions.spawn("alpha")
+    sessions.command(session, "cd /; printf 'IDLE_PREVIEW\\n'")
+    backend = psutil.Process(int(sessions.sessions()[0]["PID"])).parent()
+    backend.suspend()
+    try:
+        terminal = selector(sessions)
+        terminal.visible("Preview is not responding.")
+        terminal.wait(lambda: terminal.screen.display[1].rstrip().endswith("Unavailable"))
+        picker = psutil.Process(terminal.child.pid)
+        sessions.wait(lambda: len(picker.net_connections(kind="unix")) == 1)
+    finally:
+        backend.resume()
+    terminal.visible("IDLE_PREVIEW")
+    column = terminal.screen.display[0].index("Directory")
+    terminal.wait(lambda: terminal.screen.display[1][column:].rstrip() == "/")
+    cancel(terminal)
+
+
 def test_select_idle_uses_no_repeated_frames_or_polling(sessions):
     session = sessions.spawn("dev")
     sessions.command(session, "printf '\\033[2J\\033[HIDLE_VIEW\\n'")
@@ -510,16 +529,18 @@ def test_select_continuous_output_limits_frames_and_memory(sessions, record_prop
     cancel(terminal)
 
 
-def test_select_large_rgb_frame_is_fully_delivered(sessions):
-    session = sessions.spawn("colors", rows=160, cols=320)
+@pytest.mark.parametrize("rows", [110, 160])
+def test_select_large_rgb_frame_is_fully_delivered(sessions, rows):
+    session = sessions.spawn("colors", rows=rows, cols=320)
     sessions.command(session, f"{shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'tests/select_output.py'))} --colors")
-    terminal = selector(sessions, rows=160, cols=320)
+    terminal = selector(sessions, rows=rows, cols=320)
     terminal.child.expect_exact("COLOR_GRID")
+    assert "\x1b[38:2:20:10:30mX" not in terminal.child.before
     terminal.child.expect_exact("\x1b[?2026l")
     frame = terminal.child.before
     assert len(frame) > 256 * 1024
     assert "\x1b[38:2:20:10:30mX" in frame
-    assert "\x1b[38:2:61:154:215mX" in frame
+    assert f"\x1b[38:2:61:{rows - 6}:{61 + rows - 6}mX" in frame
     cancel(terminal)
 
 

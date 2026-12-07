@@ -13,6 +13,52 @@ const Allocator = std.mem.Allocator;
 // 快照随请求释放，将扩容和发送完成后的缓冲区页面直接归还系统。
 const snapshot_allocator = std.heap.page_allocator;
 
+const History = struct {
+    data: []u8,
+    readers: usize = 0,
+    session: ?*Session,
+
+    fn acquire(allocator: Allocator, session: *Session) !*History {
+        if (session.history == null) {
+            const history = try allocator.create(History);
+            errdefer allocator.destroy(history);
+            history.* = .{ .data = try terminal.history(snapshot_allocator, &session.term), .session = session };
+            session.history = history;
+        }
+        const history = session.history.?;
+        history.readers += 1;
+        return history;
+    }
+
+    fn release(self: *History, allocator: Allocator) void {
+        self.readers -= 1;
+        if (self.readers != 0) return;
+        if (self.session) |session| session.history = null;
+        snapshot_allocator.free(self.data);
+        allocator.destroy(self);
+    }
+};
+
+const HistoryReader = struct {
+    history: *History,
+    offset: usize = 0,
+    header_sent: usize = 0,
+
+    fn flush(self: *HistoryReader, fd: c_int) !bool {
+        const chunk = 16 * 1024;
+        const data = self.history.data;
+        const end = @min(self.offset - self.offset % chunk + chunk, data.len);
+        if (self.header_sent < 8) {
+            const header = protocol.header(.output, end - self.offset);
+            self.header_sent += try sys.write(fd, header[self.header_sent..], true);
+            if (self.header_sent < header.len) return false;
+        }
+        self.offset += try sys.write(fd, data[self.offset..end], true);
+        if (self.offset == end) self.header_sent = 0;
+        return self.offset == data.len;
+    }
+};
+
 const Client = struct {
     fd: c_int,
     id: u64,
@@ -30,6 +76,7 @@ const Client = struct {
     snapshot: ?[]u8 = null,
     snapshot_owned: bool = true,
     snapshot_offset: usize = 0,
+    history_reader: ?HistoryReader = null,
     preview_frame: preview.Frame = .{},
     closing: bool = false,
     supports_switch: bool = false,
@@ -64,11 +111,17 @@ const Session = struct {
     clients: std.ArrayList(*Client) = .empty,
     previews: std.ArrayList(*Client) = .empty,
     revision: u64 = 0,
+    history: ?*History = null,
     preview_source: preview.Source = .{},
     leader: ?*Client = null,
     input_client: ?*Client = null,
     exited: bool = false,
     allocator: Allocator,
+
+    fn invalidateHistory(self: *Session) void {
+        if (self.history) |history| history.session = null;
+        self.history = null;
+    }
 };
 
 const Resource = union(enum) { listener, signal, client: *Client, session: *Session };
@@ -173,6 +226,7 @@ const Server = struct {
         client.output.deinit(self.allocator);
         client.live.deinit(self.allocator);
         if (client.snapshot_owned) if (client.snapshot) |snapshot| snapshot_allocator.free(snapshot);
+        if (client.history_reader) |reader| reader.history.release(self.allocator);
         client.preview_frame.deinit(self.allocator);
         self.allocator.destroy(client);
     }
@@ -217,12 +271,15 @@ const Server = struct {
     }
 
     fn changed(self: *Server, session: *Session) !void {
+        session.invalidateHistory();
         session.revision +%= 1;
         for (session.previews.items) |client| if (!client.closing) try self.sendPreview(client);
     }
 
     fn finishSession(self: *Server, session: *Session, terminate: bool) !void {
         if (terminate) try terminateSession(session.pid);
+        session.invalidateHistory();
+        self.cfg.releaseLiveSession();
         std.debug.assert(self.sessions.remove(session.name));
         for (session.clients.items) |client| {
             client.session = null;
@@ -258,6 +315,8 @@ const Server = struct {
         errdefer term.deinit(self.allocator);
         const session_identity = try identity.Identity.create(self.io, self.cfg.dir_fd, name);
         errdefer session_identity.remove(self.cfg.dir_fd);
+        try self.cfg.markSessionLive();
+        errdefer self.cfg.releaseLiveSession();
         const process = try spawnShell(self.allocator, self.cfg, name, &session_identity.id, cwd, shell, environment, size);
         session.* = .{
             .name = saved_name,
@@ -317,6 +376,7 @@ const Server = struct {
         try session.identity.prepare(self.cfg.dir_fd, name);
         defer session.identity.cancel(self.cfg.dir_fd);
         if (c.unlinkat(target.dir_fd, target.socket_name, 0) < 0 and c.__errno_location().* != c.ENOENT) return sys.failure("unlink(stale rename target)");
+        try target.markSessionLive();
         const result = std.os.linux.renameat2(self.cfg.dir_fd, self.cfg.socket_name, target.dir_fd, target.socket_name, .{ .NOREPLACE = true });
         const rename_error = std.os.linux.errno(result);
         if (rename_error != .SUCCESS) {
@@ -603,7 +663,7 @@ const Server = struct {
                 if (client.session != null) return error.InvalidMessage;
                 try config.validateName(msg.payload);
                 const session = self.sessions.get(msg.payload) orelse return error.SessionNotFound;
-                client.snapshot = try terminal.history(snapshot_allocator, &session.term);
+                client.history_reader = .{ .history = try History.acquire(self.allocator, session) };
                 client.closing = true;
                 try self.respond(client, .ok, "");
             },
@@ -697,7 +757,13 @@ const Server = struct {
                     else => return err,
                 };
                 if (client.output.pending().len == 0) {
-                    if (client.snapshot) |snapshot| {
+                    if (client.history_reader) |*reader| {
+                        const finished = reader.flush(client.fd) catch |err| switch (err) {
+                            error.ConnectionClosed => return self.dropClient(client),
+                            else => return err,
+                        };
+                        if (finished) return self.dropClient(client);
+                    } else if (client.snapshot) |snapshot| {
                         const count = @min(snapshot.len - client.snapshot_offset, 16 * 1024);
                         try client.output.message(self.allocator, .output, snapshot[client.snapshot_offset..][0..count]);
                         client.snapshot_offset += count;

@@ -107,7 +107,7 @@ pub const Cache = struct {
     }
 };
 
-fn drawBorder(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8) void {
+pub fn drawBorder(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8) void {
     const border: vaxis.Style = .{ .fg = if (selected) focused_border_color else .{ .index = 8 }, .bold = selected };
     const horizontal: []const u8 = if (zoomed) "═" else "─";
     const vertical: []const u8 = if (zoomed) "║" else "│";
@@ -139,6 +139,13 @@ fn codepoint(text: *std.ArrayList(u8), cp: u21) !void {
     text.appendSliceAssumeCapacity(bytes[0..len]);
 }
 
+const ascii_bytes: [128]u8 = blk: {
+    var bytes: [128]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @intCast(i);
+    bytes[0] = ' ';
+    break :blk bytes;
+};
+
 pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, term: *vt.Terminal, snapshot: *State, rect: Rect, offset: [2]u16, selected: bool, zoomed: bool, focused_border_color: vaxis.Color, title: []const u8, force: bool) !void {
     const state = &snapshot.render;
     const foreground = term.colors.foreground.get();
@@ -167,22 +174,28 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
         if (!full and !source.dirty and row.id != null and row.id.?.eql(id)) continue;
         if (!full) clearRow(screen, rect, offset, y);
         const cells = source.cells;
-        var capacity: usize = cells.len * 4;
-        for (0..cells.len) |x| {
+        const visible = @min(cells.len, rect.width - 2);
+        var capacity: usize = 0;
+        for (0..visible) |x| {
             const cell = cells.get(x);
-            if (cell.raw.content_tag == .codepoint_grapheme) capacity += cell.grapheme.len * 4;
+            if (cell.raw.content_tag == .codepoint_grapheme) {
+                capacity += (cell.grapheme.len + 1) * 4;
+            } else if (cell.raw.codepoint() >= ascii_bytes.len) capacity += 4;
         }
         row.text.clearRetainingCapacity();
         try row.text.ensureTotalCapacity(allocator, capacity);
         const links = snapshot.rows.items[y];
         var link_index: usize = 0;
-        for (0..cells.len) |x| {
-            if (x >= rect.width - 2) break;
+        for (0..visible) |x| {
             const cell = cells.get(x);
             if (cell.raw.wide == .spacer_tail or cell.raw.wide == .spacer_head) continue;
-            const start = row.text.items.len;
-            try codepoint(&row.text, cell.raw.codepoint());
-            if (cell.raw.content_tag == .codepoint_grapheme) for (cell.grapheme) |extra| try codepoint(&row.text, extra);
+            const cp = cell.raw.codepoint();
+            const bytes = if (cp < ascii_bytes.len and cell.raw.content_tag != .codepoint_grapheme) ascii_bytes[cp..][0..1] else blk: {
+                const start = row.text.items.len;
+                try codepoint(&row.text, cp);
+                if (cell.raw.content_tag == .codepoint_grapheme) for (cell.grapheme) |extra| try codepoint(&row.text, extra);
+                break :blk row.text.items[start..];
+            };
             var style: vt.Style = if (cell.raw.style_id == 0) .{} else cell.style;
             switch (cell.raw.content_tag) {
                 .bg_color_palette => style.bg_color = .{ .palette = cell.raw.content.color_palette.data },
@@ -199,7 +212,7 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
                 break :blk .{ .uri = links.bytes.items[range.uri[0]..range.uri[1]], .params = links.bytes.items[range.params[0]..range.params[1]] };
             } else .{};
             const value: vaxis.Cell = .{
-                .char = .{ .grapheme = row.text.items[start..], .width = width },
+                .char = .{ .grapheme = bytes, .width = width },
                 .link = link,
                 .style = .{
                     .fg = color(style.fg_color, state.colors.palette, foreground),

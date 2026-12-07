@@ -26,8 +26,8 @@ pub fn build(b: *std.Build) void {
     });
     const ghostty = b.dependency("ghostty", .{
         .target = target,
-        // 终端库按需使用预留的内存页面，imx 自身保留安全检查。
-        .optimize = @as(std.builtin.OptimizeMode, if (optimize == .debug) .debug else .fast),
+        // 默认缩小终端库的代码映像，imx 自身保留安全检查。
+        .optimize = @as(std.builtin.OptimizeMode, if (optimize == .safe) .small else optimize),
         .@"emit-lib-vt" = true,
         .@"emit-xcframework" = false,
         .@"emit-macos-app" = false,
@@ -53,6 +53,9 @@ pub fn build(b: *std.Build) void {
     module.addOptions("build_options", options);
     module.addAnonymousImport("install.sh", .{ .root_source_file = b.path("install.sh") });
     const exe = b.addExecutable(.{ .name = "imx", .root_module = module });
+    exe.link_function_sections = true;
+    exe.link_data_sections = true;
+    exe.link_gc_sections = true;
     b.installArtifact(exe);
     for (layout.license_files) |file| {
         const source = if (std.mem.startsWith(u8, file, "third-party/")) b.fmt("licenses/{s}", .{file[12..]}) else file;

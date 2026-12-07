@@ -26,7 +26,7 @@ imx -v
 
 系统安装需要在 `/usr/local/share/fish/vendor_completions.d/` 和 `/usr/share/fish/vendor_completions.d/` 同时提供 Fish 补全文件。上面的命令将程序安装到 `/usr/local`，并将 Fish 补全复制到另一个标准目录。使用安装脚本时会自动完成这些操作。
 
-默认生成使用 musl 的静态可执行文件。imx 使用 `safe` 编译模式，开启运行时安全检查；终端库使用 `fast` 模式。`debug` 模式同时开启终端库的安全检查。
+默认生成使用 musl 的静态可执行文件。imx 使用 `safe` 编译模式并开启运行时安全检查，Ghostty 终端库使用 `small` 模式以减少常驻代码页。选择 `debug`、`fast` 或 `small` 时，两者均使用所选模式。
 
 通过 `-Doptimize=debug|safe|fast|small` 选择编译模式。例如：
 

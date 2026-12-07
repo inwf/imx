@@ -156,7 +156,10 @@ const Plan = struct {
         var runtime = endpoint;
         errdefer runtime.deinit();
         try runtime.lock();
-        for ([_][]const u8{ runtime.lock_name, runtime.socket_name, runtime.log_name }) |name| {
+        var buffer: [std.fs.max_name_bytes]u8 = undefined;
+        const live_name = if (runtime.session_name != null) try runtime.liveFileName(&buffer) else null;
+        for ([_]?[]const u8{ runtime.lock_name, runtime.socket_name, runtime.log_name, live_name }) |entry| {
+            const name = entry orelse continue;
             const file = try std.fs.path.join(self.allocator, &.{ runtime.path, name });
             defer self.allocator.free(file);
             try self.addFile(file, false);

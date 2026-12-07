@@ -162,6 +162,7 @@ pub const View = struct {
         } else return;
         self.dirty = true;
         self.repaint = true;
+        self.next_frame = 0;
     }
 
     pub fn draw(self: *View, output: *protocol.Queue) !void {

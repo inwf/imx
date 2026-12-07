@@ -55,9 +55,11 @@ const Selector = struct {
     dirty: bool = true,
     repaint: bool = true,
     preview_dirty: bool = false,
+    preview_ready: bool = false,
     scroll_delta: i32 = 0,
     scroll_changed: bool = false,
     scrolling: bool = false,
+    scroll_feedback_pending: bool = false,
     mouse_enabled: bool,
     pressed: ?Click = null,
     last_click: ?Click = null,
@@ -79,9 +81,9 @@ const Selector = struct {
             directory.refresh_pending = true;
             return;
         }
-        directory.query = sessions.Query.init(self.allocator, self.io, self.root, self.names[index], "{}") catch |err| switch (err) {
+        directory.query = sessions.Query.init(self.allocator, self.io, self.root, self.names[index], "{}", false) catch |err| switch (err) {
             error.SessionNotFound => {
-                try self.setDirectory(directory, "Unavailable");
+                try self.setDirectory(directory, null);
                 return;
             },
             else => return err,
@@ -89,9 +91,9 @@ const Selector = struct {
         directory.deadline = try sys.monotonicMilliseconds() + 1000;
     }
 
-    fn setDirectory(self: *Selector, directory: *Directory, path: []const u8) !void {
-        if (directory.path) |previous| if (std.mem.eql(u8, previous, path)) return;
-        const copy = try self.allocator.dupe(u8, path);
+    fn setDirectory(self: *Selector, directory: *Directory, path: ?[]const u8) !void {
+        if (path) |value| if (directory.path) |previous| if (std.mem.eql(u8, previous, value)) return;
+        const copy = if (path) |value| try self.allocator.dupe(u8, value) else null;
         if (directory.path) |previous| self.allocator.free(previous);
         directory.path = copy;
         self.dirty = true;
@@ -101,7 +103,7 @@ const Selector = struct {
     fn finishDirectories(self: *Selector, now: i64) !void {
         for (self.directories, 0..) |*directory, index| if (directory.query) |*query| {
             if (query.state == .pending and now < directory.deadline.?) continue;
-            try self.setDirectory(directory, if (query.info) |info| info.directory else "Unavailable");
+            try self.setDirectory(directory, if (query.info) |info| info.directory else null);
             query.deinit(self.allocator);
             directory.query = null;
             directory.deadline = null;
@@ -134,6 +136,7 @@ const Selector = struct {
         self.scroll_delta = 0;
         self.scroll_changed = false;
         self.scrolling = false;
+        self.scroll_feedback_pending = false;
         self.request.deinit(self.allocator);
         self.request = .{};
         self.reader.deinit(self.allocator);
@@ -181,6 +184,7 @@ const Selector = struct {
 
     fn preview(self: *Selector) !void {
         self.preview_dirty = false;
+        self.preview_ready = false;
         self.next_draw = null;
         self.disconnect();
         self.message = null;
@@ -199,7 +203,10 @@ const Selector = struct {
             else => return err,
         };
         self.message = "Loading preview...";
-        self.initial_deadline = try sys.monotonicMilliseconds() + 1000;
+        const now = try sys.monotonicMilliseconds();
+        self.initial_deadline = now + 1000;
+        // 快速响应与选中行一同绘制，较慢的后台再显示加载提示。
+        self.next_draw = now + 8;
         try self.requestPreview();
     }
 
@@ -223,6 +230,7 @@ const Selector = struct {
         self.scroll_delta = 0;
         self.scroll_changed = false;
         self.scrolling = true;
+        self.scroll_feedback_pending = true;
     }
 
     fn receive(self: *Selector) !void {
@@ -243,11 +251,15 @@ const Selector = struct {
                 .done => {
                     if (message.payload.len != 0) return error.InvalidMessage;
                     if (self.stream.handler.semantic_failure) return error.TerminalStateFailure;
+                    const first = !self.preview_ready;
+                    self.preview_ready = true;
+                    if (self.message != null or self.scroll_feedback_pending) self.next_draw = null;
                     if (self.message != null) self.repaint = true;
+                    self.scroll_feedback_pending = false;
                     self.message = null;
                     self.initial_deadline = null;
                     self.next_request = try sys.monotonicMilliseconds() + frame_interval_ms;
-                    try self.requestDirectory(self.selected);
+                    if (!first or self.directories[self.selected].path == null) try self.requestDirectory(self.selected);
                     self.dirty = true;
                 },
                 .failure => {
@@ -370,12 +382,18 @@ const Selector = struct {
             printClipped(label.child(.{ .x_off = 2 }), name, style);
             if (show_directory) {
                 const directory = window.child(.{ .x_off = directory_col, .y_off = row, .height = 1 });
-                printClipped(directory, self.directories[index].path orelse "Loading...", style);
+                const entry = self.directories[index];
+                printClipped(directory, entry.path orelse if (entry.query != null) "Loading..." else "Unavailable", style);
             }
         }
         if (self.previewRect()) |rect| {
-            try self.state.update(self.allocator, &self.term);
-            try render.draw(self.allocator, &self.cache, &self.vx.screen, &self.term, &self.state, rect, .{ 0, 0 }, false, false, .default, self.selectedName() orelse "Preview", self.repaint);
+            const title = self.selectedName() orelse "Preview";
+            if (self.preview_ready) {
+                try self.state.update(self.allocator, &self.term);
+                try render.draw(self.allocator, &self.cache, &self.vx.screen, &self.term, &self.state, rect, .{ 0, 0 }, false, false, .default, title, self.repaint);
+            } else {
+                render.drawBorder(&self.vx.screen, rect, .{ 0, 0 }, false, false, .default, title);
+            }
             if (self.message) |message| _ = window.printSegment(.{ .text = message }, .{ .row_offset = rect.y + 1, .col_offset = 1, .wrap = .none });
         }
         if (self.names.len == 0 and self.size.rows > 1) _ = window.printSegment(.{ .text = "No sessions." }, .{ .row_offset = 1, .wrap = .none });
