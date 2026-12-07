@@ -31,7 +31,7 @@ def test_directory_tracks_cd_and_reattach(sessions, shell):
     attached = sessions.spawn(initialize=False)
     attached.expect_prompt("[dev] BASE:~/项目 with spaces> ")
     assert sessions.sessions()[0]["DIRECTORY"] == str(directory)
-    attached.sendline("cd ..; printf '\\nDIRECTORY_CHANGED\\n'")
+    attached.sendline("cd ..; printf '\\nDIRECTORY_%s\\n' CHANGED")
     attached.expect_screen("DIRECTORY_CHANGED")
     assert sessions.sessions()[0]["DIRECTORY"] == str(sessions.home)
 
