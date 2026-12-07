@@ -55,6 +55,40 @@ mkdir -p work/runtime
 TMPDIR="$PWD/work/runtime" uv run --frozen --project tests python tests/benchmark_interactive_memory.py --before work/before/bin/imx --after work/after/bin/imx --report work/interactive-memory.json
 ```
 
+## Alt+Z 窗格放大与恢复
+
+在 x86_64 Linux 的 160×40 真实 Bash PTY 中左右分屏，聚焦右侧窗格。每次单独发送一次 Alt+Z，从输入写入到收到包含目标边框、标题和 Bash 输出的完整画面计时，随后读取 Bash 所在 PTY 的窗口尺寸。放大时内容区域为 158×38，恢复时为 78×38。每个版本、每种场景、每个方向采样 100 次。时间不包含显示器刷新。
+
+| Bash 场景 | 操作 | v0.21.3 中位数 | 优化后中位数 | v0.21.3 P95 | 优化后 P95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 空闲 | 放大 | 1.521 ms | 1.053 ms | 1.773 ms | 1.294 ms |
+| 空闲 | 恢复 | 1.561 ms | 1.106 ms | 1.781 ms | 1.290 ms |
+| 已输出 1,000 行长文本 | 放大 | 3.657 ms | 3.167 ms | 3.955 ms | 3.581 ms |
+| 已输出 1,000 行长文本 | 恢复 | 3.587 ms | 3.072 ms | 3.857 ms | 3.401 ms |
+
+复测时分别指定两个版本的可执行文件，为每个版本保存独立报告。
+
+```bash
+mkdir -p work/runtime
+TMPDIR="$PWD/work/runtime" IMX_BINARY="$PWD/zig-out/bin/imx" uv run --frozen --project tests python tests/benchmark_zoom.py --samples 100 --report work/zoom.json
+```
+
+## 鼠标拖动窗格分隔线
+
+在 x86_64 Linux 的 100×30 Bash PTY 中左右分屏，右侧窗格输出 1,000 行可换行文本。基准按住鼠标左键，将每批坐标写入 PTY，记录从写入到收到目标列两端边框所在的完整画面的时间。每种情况采样 30 次。该时间不包含显示器刷新。
+
+| 每批拖动坐标数量 | v0.21.3 中位数 | 优化后中位数 | v0.21.3 P95 | 优化后 P95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.915 ms | 2.922 ms | 3.112 ms | 3.136 ms |
+| 16 | 37.986 ms | 3.088 ms | 39.080 ms | 3.442 ms |
+| 256 | 596.582 ms | 3.227 ms | 604.737 ms | 3.531 ms |
+
+每批只有一个坐标时，分隔线移动一列。较大批次测量输入积压时追上最终坐标的延迟。窗格在每批输入结束时按最终坐标重排，松开按钮时采用释放位置。复测时分别将 `IMX_BINARY` 指向两个版本的可执行文件，并分别保存报告。
+
+```bash
+TMPDIR="$PWD/work/runtime" IMX_BINARY="$PWD/zig-out/bin/imx" uv run --frozen --project tests python tests/benchmark_mouse_resize.py --report work/mouse-resize.json
+```
+
 ## 空闲会话
 
 会话完成初始化后分离，历史仅包含初始化输出。

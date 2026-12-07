@@ -447,7 +447,7 @@ const App = struct {
     mouse_enabled: bool,
     confirm_session_close: bool,
     mouse_mode: MouseMode = .none,
-    resize_drag: ?struct { node: ?*Node, grab_offset: i32 } = null,
+    resize_drag: ?struct { node: ?*Node, grab_offset: i32, pending: ?[2]i32 = null } = null,
     separator_click: ?struct { node: *Node, x: i32, y: i32, time: i64, repeated: bool } = null,
     selection_drag: ?struct { pane: ?*Pane } = null,
     zoomed: bool = false,
@@ -879,6 +879,11 @@ const App = struct {
     }
 
     fn input(self: *App, result: keyboard.Input.Result) !void {
+        if (result.event == null and result.action == null and result.bytes.len == 0) return;
+        const continues_resize = if (result.event) |event| event == .mouse and
+            ((event.mouse.type == .drag and event.mouse.button == .left) or
+                (event.mouse.type == .release and (event.mouse.button == .left or event.mouse.button == .none))) else false;
+        if (!continues_resize) try self.flushResize();
         const pane = self.focused;
         const queued = pane.input.pending().len;
         defer if (pane.input.pending().len > queued) {
@@ -1014,6 +1019,14 @@ const App = struct {
         if (self.resize_drag) |*drag| drag.node = null;
     }
 
+    fn flushResize(self: *App) !void {
+        const drag = if (self.resize_drag) |*value| value else return;
+        const position = drag.pending orelse return;
+        drag.pending = null;
+        const node = drag.node orelse return;
+        if (node.resizeTo(position[0], position[1], drag.grab_offset)) try self.arrange();
+    }
+
     fn cancelSelection(self: *App) void {
         if (self.selection_drag) |*drag| {
             if (drag.pane) |pane| pane.selection.cancel(&pane.term);
@@ -1066,7 +1079,11 @@ const App = struct {
                     if (released and self.separator_click != null and self.separator_click.?.repeated) {
                         node.centerSeparator(x, y);
                         self.separator_click = null;
-                    } else if (node.resizeTo(x, y, drag.grab_offset) and !released) try self.arrange();
+                    } else if (released) {
+                        _ = node.resizeTo(x, y, drag.grab_offset);
+                    } else {
+                        self.resize_drag.?.pending = .{ x, y };
+                    }
                 }
                 if (released) {
                     self.resize_drag = null;
@@ -1567,6 +1584,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                     app.dirty = true;
                 }
                 for (bytes[0..n]) |byte| try app.input(try app.keys.feed(&.{byte}, after_poll));
+                try app.flushResize();
             }
         }
     }

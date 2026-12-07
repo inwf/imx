@@ -117,6 +117,18 @@ def test_drag_uses_final_release_position_and_preserves_click_size(sessions):
     terminal.focused(1)
 
 
+def test_queued_drag_reports_preserve_release_and_keyboard_order(sessions):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.child.send("\x1b[<0;50;8M\x1b[<32;65;8M\x1b[<0;50;8m")
+    terminal.command("stty size", "original-size", "28 48\n")
+    terminal.child.send("\x1b[<0;50;8M\x1b[<32;55;8M\x1b[<32;66;8M\x1b0\x1b[<0;75;8m")
+    terminal.focused(0)
+    terminal.wait(lambda: origin(terminal, 1) == (66, 0))
+    terminal.command("stty size", "left-size", "28 64\n")
+
+
 def test_double_click_centers_only_the_selected_nested_split(sessions):
     terminal = PaneTerminal(sessions)
     terminal.split()
