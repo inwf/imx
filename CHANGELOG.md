@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.21.2 (2026-12-07)
+
+### Performance
+
+- Typing, changing pane focus and switching session previews now trigger prompt screen updates. In an 80×24 Bash terminal, median typing latency fell from 16.284 to 0.687 ms and preview switching from 101.328 to 1.073 ms.
+- Session name completion can identify live sessions even when a backend is paused. With one paused backend, median completion time fell from 251.876 to 1.199 ms. Older backends remain discoverable through the existing protocol.
+- Concurrent `imx cat` readers share a history snapshot. With 160 readers, total proportional memory use for the backend and readers fell from 149.69 to 26.75 MiB.
+- Smaller terminal code and reusable pane text buffers reduce interactive memory use. Installed disk usage on x86_64 fell from 3,144 to 2,648 KiB.
+
+### Fixed
+
+- The session selector displays the first preview after the complete snapshot arrives and refreshes the working directory when an idle backend responds after a timeout.
+- Session completion uses a separate file for its lifetime lock, keeping the startup lock available on filesystems that implement `flock` with record locks.
+
 ## 0.21.1 (2026-11-30)
 
 ### Fixed
