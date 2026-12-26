@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.22.0 (2026-12-26)
+
+### Added
+
+- With `panes.mouse = true`, drag a pane's outer border into another pane to swap their positions, or drop it on a border to split the space with that pane. The moving pane keeps its number, shell, session, and history.
+- Extend a corner pane along an entire side of the window by dragging its inner border to the opposite window edge. For example, drag the top border of the bottom-left pane to the top of the window to fill the left side.
+
+### Changed
+
+- Mouse and keyboard resizing follow the current pane boundaries regardless of split order. In a two-by-two grid, drag the lower half of the vertical separator to resize only the bottom row. Drag the intersection horizontally to adjust both rows or vertically to adjust both columns.
+
+### Fixed
+
+- Resizing the terminal preserves equal shares within each region with fixed gaps. Closing or resizing a pane in a temporarily smaller terminal preserves the proportions of independent rows and columns.
+- `imx reload` checks whether the saved layout can be restored with the requested gaps. If the layout would exceed the supported dimensions, it reports `ReloadLayoutTooLarge` and keeps the current configuration and running shells.
+
 ## 0.21.4 (2026-12-07)
 
 ### Performance
