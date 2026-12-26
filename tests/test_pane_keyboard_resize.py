@@ -110,10 +110,11 @@ def test_keyboard_resize_quadrants_and_outer_edges(sessions, number, shrink):
         width = 50 + (change if horizontal else 0)
         height = 15 + (0 if horizontal else change)
         step = (-1 if direction in ("left", "up") else 1) if movable else 0
-        divider_x = 50 + (step if horizontal else 0)
+        top_x = 50 + (step if horizontal and number in (0, 1) else 0)
+        bottom_x = 50 + (step if horizontal and number in (2, 3) else 0)
         left_y = 15 + (step if not horizontal and number in (0, 3) else 0)
         right_y = 15 + (step if not horizontal and number in (1, 2) else 0)
-        expected = {0: (0, 0), 1: (divider_x, 0), 2: (divider_x, right_y), 3: (0, left_y)}
+        expected = {0: (0, 0), 1: (top_x, 0), 2: (bottom_x, right_y), 3: (0, left_y)}
         terminal.child.send(resize_key(direction, shrink=shrink))
         terminal.command("stty size", f"quadrant-{direction}", f"{height - 2} {width - 2}\n")
         terminal.wait(lambda: {pane: origin(terminal, pane) for pane in initial} == expected)
@@ -150,11 +151,11 @@ def test_keyboard_resize_all_four_central_edges(sessions, primary, shrink):
     )
     terminal.wait(lambda: {pane: origin(terminal, pane) for pane in initial} == initial)
     expected = (
-        {"left": (90, 30, 41, 15), "right": (94, 30, 43, 15),
-         "up": (90, 30, 45, 11), "down": (90, 34, 45, 13)}
+        {"left": (90, 30, 41, 15), "right": (94, 30, 41, 15),
+         "up": (90, 30, 45, 11), "down": (90, 34, 45, 11)}
         if shrink else
-        {"left": (86, 30, 47, 15), "right": (90, 30, 49, 15),
-         "up": (90, 26, 45, 17), "down": (90, 30, 45, 19)}
+        {"left": (86, 30, 49, 15), "right": (90, 30, 49, 15),
+         "up": (90, 26, 45, 19), "down": (90, 30, 45, 19)}
     )
     for direction, (x, y, width, height) in expected.items():
         terminal.child.send(resize_key(direction, shrink=shrink) * 4)

@@ -153,8 +153,11 @@ pub const Size = struct {
     rows: u16,
     cols: u16,
 
+    pub const max_rows = 256;
+    pub const max_cols = 512;
+
     pub fn validate(self: Size) !void {
-        if (self.rows == 0 or self.cols == 0 or self.rows > 256 or self.cols > 512) return error.InvalidTerminalSize;
+        if (self.rows == 0 or self.cols == 0 or self.rows > max_rows or self.cols > max_cols) return error.InvalidTerminalSize;
     }
 
     pub fn get(fd: c_int) !Size {

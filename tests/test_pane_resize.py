@@ -26,6 +26,101 @@ def drag(terminal, start, end, release=True):
         terminal.child.send(f"\x1b[<0;{end[0]};{end[1]}m")
 
 
+def make_grid(terminal, primary):
+    secondary = "down" if primary == "right" else "right"
+    terminal.split(primary)
+    terminal.visible("1: shell")
+    terminal.split(secondary)
+    terminal.visible("2: shell")
+    terminal.focus(0)
+    terminal.split(secondary)
+    terminal.visible("3: shell")
+    return (1, 3) if primary == "right" else (3, 1)
+
+
+@pytest.mark.parametrize("primary", ["right", "down"])
+@pytest.mark.parametrize("gap", [0, 2])
+def test_local_edges_and_relocation_ignore_split_order(sessions, primary, gap):
+    config = sessions.home / ".config/imx/config.toml"
+    config.write_text(f"[panes]\nmouse = true\nhorizontal_gap = {gap}\nvertical_gap = {gap}\n")
+    terminal = PaneTerminal(sessions)
+    upper_right, lower_left = make_grid(terminal, primary)
+    terminal.focus(lower_left)
+    terminal.child.sendline("IMX_MOVING_SHELL=$$")
+    x, y = (100 + gap) // 2, (30 + gap) // 2
+    drag(terminal, (x - gap, 23), (x - gap + 12, 23))
+    terminal.wait(lambda: origin(terminal, 2) == (x + 12, y))
+    assert origin(terminal, upper_right) == (x, 0)
+    terminal.command("stty size", "wide", f"{28 - y} {x - gap + 10}\n")
+    drag(terminal, (25, y + 1), (25, 1))
+    terminal.wait(lambda: origin(terminal, lower_left) == (0, 0))
+    terminal.command("stty size", "full-height", f"28 {x - gap + 10}\n")
+    assert origin(terminal, 0) == (x + 12, 0)
+    assert origin(terminal, 2) == (x + 12, y)
+    destination = origin(terminal, upper_right)
+    assert destination[0] > x + 12 and destination[1] == 0
+    drag(terminal, (1, 23), (94, 7))
+    terminal.wait(lambda: origin(terminal, lower_left) == destination and origin(terminal, upper_right) == (0, 0))
+    terminal.focused(lower_left)
+    terminal.command("stty size", "relocated", f"{y - gap - 2} {98 - destination[0]}\n")
+    terminal.command('test "$IMX_MOVING_SHELL" = "$$" && printf same', "same-shell", "same")
+
+
+@pytest.mark.parametrize("primary", ["right", "down"])
+def test_drag_across_endpoint_swaps_live_and_can_reverse(sessions, primary):
+    terminal = PaneTerminal(sessions)
+    upper_right, lower_left = make_grid(terminal, primary)
+    terminal.focus(lower_left)
+    drag(terminal, (50, 23), (75, 7), release=False)
+    terminal.wait(lambda: origin(terminal, lower_left) == (50, 0) and origin(terminal, upper_right) == (0, 15))
+    terminal.child.send("\x1b[<32;65;23M")
+    terminal.wait(lambda: origin(terminal, 2) == (65, 15))
+    assert origin(terminal, lower_left) == (0, 15)
+    assert origin(terminal, upper_right) == (50, 0)
+    terminal.child.send("\x1b[<0;75;7m")
+    terminal.wait(lambda: origin(terminal, lower_left) == (50, 0) and origin(terminal, upper_right) == (0, 15))
+    terminal.focused(lower_left)
+    drag(terminal, (75, 15), (75, 20))
+    terminal.wait(lambda: origin(terminal, 2) == (50, 20))
+    assert origin(terminal, upper_right) == (0, 15)
+    terminal.command("stty size", "top-right-size", "18 48\n")
+
+
+@pytest.mark.parametrize("primary", ["right", "down"])
+def test_crossing_follows_drag_direction_and_double_click_is_local(sessions, primary):
+    terminal = PaneTerminal(sessions)
+    upper_right, lower_left = make_grid(terminal, primary)
+    drag(terminal, (51, 16), (52, 21))
+    terminal.wait(lambda: origin(terminal, lower_left) == (0, 20) and origin(terminal, 2) == (50, 20))
+    drag(terminal, (50, 20), (60, 21))
+    terminal.wait(lambda: origin(terminal, upper_right) == (60, 0) and origin(terminal, 2) == (60, 20))
+    terminal.click(60, 25)
+    terminal.click(60, 25)
+    terminal.wait(lambda: origin(terminal, 2) == (50, 20))
+    assert origin(terminal, upper_right) == (60, 0)
+
+
+@pytest.mark.parametrize("drop,expected", [
+    ((25, 1), {0: (0, 15), 1: (0, 0)}),
+    ((25, 30), {0: (0, 0), 1: (0, 15)}),
+    ((1, 15), {0: (50, 0), 1: (0, 0)}),
+    ((50, 15), {0: (0, 0), 1: (50, 0)}),
+])
+def test_move_outer_border_to_split_target(sessions, drop, expected):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.child.sendline("original_pid=$$")
+    drag(terminal, (100, 9), drop)
+    terminal.wait(lambda: {n: origin(terminal, n) for n in expected} == expected)
+    terminal.focused(1)
+    size = "13 98\n" if drop[1] in (1, 30) else "28 48\n"
+    terminal.command('test "$original_pid" = "$$" && stty size', "moved-size", size)
+    terminal.child.send("\x1bw")
+    terminal.wait(lambda: origin(terminal, 1) is None and origin(terminal, 0) == (0, 0))
+    terminal.command("stty size", "remaining-size", "28 98\n")
+
+
 @pytest.mark.parametrize("direction", ["right", "down"])
 @pytest.mark.parametrize("edge", [0, 1])
 def test_drag_resizes_live_and_preserves_proportions(sessions, direction, edge):

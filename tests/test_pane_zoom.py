@@ -51,11 +51,12 @@ def test_zoom_quadrants_restores_resized_layout_and_focus(sessions, number, gap)
     left = (100 - gap) // 2 + 7
     top = (30 - gap) // 2
     terminal.command("stty size", "adjusted", f"{top + 1} {left - 2}\n")
-    initial = {0: (0, 0), 1: (left + gap, 0), 2: (left + gap, top + gap), 3: (0, top + 3 + gap)}
+    bottom_left = (100 - gap) // 2
+    initial = {0: (0, 0), 1: (left + gap, 0), 2: (bottom_left + gap, top + 3 + gap), 3: (0, top + 3 + gap)}
     terminal.wait(lambda: {pane: origin(terminal, pane) for pane in initial} == initial)
     terminal.focus(number)
-    width = left if number in (0, 3) else 100 - gap - left
-    heights = {0: top + 3, 1: top, 2: 30 - gap - top, 3: 30 - gap - top - 3}
+    widths = {0: left, 1: 100 - gap - left, 2: 100 - gap - bottom_left, 3: bottom_left}
+    heights = {0: top + 3, 1: top + 3, 2: 30 - gap - top - 3, 3: 30 - gap - top - 3}
     for iteration in range(2):
         terminal.child.send(ZOOM)
         zoomed(terminal, number)
@@ -64,9 +65,9 @@ def test_zoom_quadrants_restores_resized_layout_and_focus(sessions, number, gap)
         terminal.child.send(ZOOM)
         terminal.wait(lambda: {pane: origin(terminal, pane) for pane in initial} == initial)
         terminal.focused(number)
-        terminal.command("stty size", f"restored-{iteration}", f"{heights[number] - 2} {width - 2}\n")
+        terminal.command("stty size", f"restored-{iteration}", f"{heights[number] - 2} {widths[number] - 2}\n")
         for pane, (x, y) in initial.items():
-            pane_width = left if pane in (0, 3) else 100 - gap - left
+            pane_width = widths[pane]
             assert terminal.screen.display[y][x] == "┌"
             assert terminal.screen.display[y][x + pane_width - 1] == "┐"
             assert terminal.screen.display[y + heights[pane] - 1][x] == "└"
@@ -89,9 +90,9 @@ def test_zoom_tracks_terminal_size_and_restores_proportions(sessions):
     terminal.command("stty size", "large-zoom", "58 198\n")
     zoomed(terminal, 2)
     terminal.child.send(ZOOM)
-    expected = {0: (0, 0), 1: (114, 0), 2: (114, 30), 3: (0, 30)}
+    expected = {0: (0, 0), 1: (114, 0), 2: (100, 30), 3: (0, 30)}
     terminal.wait(lambda: {pane: origin(terminal, pane) for pane in expected} == expected)
-    terminal.command("stty size", "large-restored", "28 84\n")
+    terminal.command("stty size", "large-restored", "28 98\n")
 
 
 @pytest.mark.parametrize("mode, key", [
