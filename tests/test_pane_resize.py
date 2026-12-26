@@ -38,6 +38,74 @@ def make_grid(terminal, primary):
     return (1, 3) if primary == "right" else (3, 1)
 
 
+def test_outer_border_click_preserves_layout_in_scrolled_terminal(sessions):
+    terminal = PaneTerminal(sessions)
+    for number in (1, 2):
+        terminal.split()
+        terminal.visible(f"{number}: shell")
+    terminal.focus(0)
+    terminal.screen.resize(lines=30, columns=24)
+    terminal.child.setwinsize(30, 24)
+    terminal.wait(lambda: origin(terminal, 1) == (12, 0))
+    terminal.child.send("\x1b[<0;19;1M")
+    terminal.focused(1)
+    assert origin(terminal, 1) == (12, 0)
+    terminal.child.send("\x1b[<0;19;1m")
+    terminal.wait(lambda: origin(terminal, 1) == (0, 0) and origin(terminal, 2) == (12, 0))
+    terminal.command("stty size", "middle-pane", "28 10\n")
+
+
+@pytest.mark.parametrize("primary", ["right", "down"])
+def test_independent_segments_fit_at_minimum_size(sessions, primary):
+    terminal = PaneTerminal(sessions)
+    upper_right, lower_left = make_grid(terminal, primary)
+    direction = "down" if primary == "right" else "right"
+    for number, source in [(4, 0), (5, 2)]:
+        terminal.focus(source)
+        terminal.split(direction)
+        terminal.visible(f"{number}: shell")
+    terminal.focus(0)
+    if direction == "right":
+        rows, cols = 30, 36
+        positions = {0: (0, 0), 4: (12, 0), upper_right: (24, 0),
+                     lower_left: (0, 15), 2: (12, 15), 5: (24, 15)}
+    else:
+        rows, cols = 15, 100
+        positions = {0: (0, 0), 4: (0, 5), lower_left: (0, 10),
+                     upper_right: (50, 0), 2: (50, 5), 5: (50, 10)}
+    terminal.screen.resize(lines=rows, columns=cols)
+    terminal.child.setwinsize(rows, cols)
+    terminal.command("stty size", "minimum", "13 10\n" if direction == "right" else "3 48\n")
+    assert {n: origin(terminal, n) for n in positions} == positions
+    terminal.screen.resize(lines=30, columns=100)
+    terminal.child.setwinsize(30, 100)
+    terminal.wait(lambda: origin(terminal, 5) == ((75, 15) if direction == "right" else (50, 22)))
+    assert origin(terminal, 4) == ((25, 0) if direction == "right" else (0, 7))
+
+
+@pytest.mark.parametrize("primary", ["right", "down"])
+def test_close_preserves_other_axis_proportions(sessions, primary):
+    terminal = PaneTerminal(sessions)
+    terminal.split(primary)
+    terminal.visible("1: shell")
+    horizontal = primary == "right"
+    drag(terminal, (50, 8) if horizontal else (25, 15), (70, 8) if horizontal else (25, 20))
+    terminal.wait(lambda: origin(terminal, 1) == ((70, 0) if horizontal else (0, 20)))
+    terminal.split("down" if horizontal else "right")
+    terminal.visible("2: shell")
+    rows, cols = (30, 24) if horizontal else (10, 100)
+    terminal.screen.resize(lines=rows, columns=cols)
+    terminal.child.setwinsize(rows, cols)
+    terminal.wait(lambda: origin(terminal, 2) == ((12, 15) if horizontal else (50, 5)))
+    terminal.child.send("\x1bw")
+    terminal.wait(lambda: origin(terminal, 2) is None)
+    terminal.focused(1)
+    terminal.screen.resize(lines=30, columns=100)
+    terminal.child.setwinsize(30, 100)
+    terminal.command("stty size", "restored", "28 28\n" if horizontal else "8 98\n")
+    assert origin(terminal, 1) == ((70, 0) if horizontal else (0, 20))
+
+
 @pytest.mark.parametrize("primary", ["right", "down"])
 @pytest.mark.parametrize("gap", [0, 2])
 def test_local_edges_and_relocation_ignore_split_order(sessions, primary, gap):

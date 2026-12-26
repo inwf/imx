@@ -291,7 +291,7 @@ const App = struct {
         const gaps = [2]u16{ preferences.horizontal_gap, preferences.vertical_gap };
         const gaps_changed = !std.meta.eql(self.geometry.gap, gaps);
         self.cancelResize();
-        if (gaps_changed) self.geometry.checkGaps(gaps) catch {
+        if (gaps_changed) self.geometry.fit(self.size, gaps) catch {
             return self.reload_listener.respond(self.allocator, "imx: Pane gaps exceed the supported layout size (ReloadLayoutTooLarge).\n");
         };
         const packet = try std.json.Stringify.valueAlloc(self.allocator, context.Options{ .keybindings = preferences.keybindings, .mouse_enabled = preferences.mouse_enabled }, .{});
@@ -309,10 +309,7 @@ const App = struct {
             state.value.detach = preferences.keybindings.detach;
             pane.options_pending = true;
         };
-        if (gaps_changed) {
-            self.geometry.fit(self.size, gaps);
-            try self.arrange();
-        }
+        if (gaps_changed) try self.arrange();
         self.dirty = true;
         self.repaint = true;
         return self.reload_listener.respond(self.allocator, "ok");
@@ -404,11 +401,16 @@ const App = struct {
         try self.setZoom(false);
         self.cancelResize();
         self.cancelSelection();
+        try self.setFocus(pane);
+        self.updateOffset();
+    }
+
+    fn setFocus(self: *App, pane: *Pane) !void {
+        if (self.focused == pane) return;
         if (!self.mouse_enabled) self.mouse_pane = null;
         if (self.focused.term.modes.get(.focus_event)) try self.focused.input.append(self.allocator, "\x1b[O");
         self.focused = pane;
         if (pane.term.modes.get(.focus_event)) try pane.input.append(self.allocator, "\x1b[I");
-        self.updateOffset();
         self.dirty = true;
         self.next_frame = 0;
     }
@@ -477,7 +479,7 @@ const App = struct {
         if (self.panes.items.len > 0 and self.focused == pane) self.focused = self.panes.items[@min(index, self.panes.items.len - 1)];
         pane.deinit();
         if (self.panes.items.len > 0) {
-            self.geometry.fit(self.size, self.geometry.gap);
+            try self.geometry.fit(self.size, self.geometry.gap);
             try self.arrange();
         }
     }
@@ -816,8 +818,10 @@ const App = struct {
     fn cancelResize(self: *App) void {
         self.separator_click = null;
         if (self.resize_drag) |*drag| {
-            if (drag.capture != null) self.geometry.finishDrag();
+            if (drag.capture == null) return;
+            self.geometry.rememberChanges();
             drag.capture = null;
+            self.updateOffset();
         }
     }
 
@@ -860,7 +864,8 @@ const App = struct {
             self.cancelSelection();
             self.selection_drag = null;
             if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y })) |capture| {
-                if (capture.outer()) try self.focus(self.panes.items[capture.source.?]);
+                // 鼠标按下和松开使用同一视口，结束拖动后再滚动到新焦点。
+                if (capture.outer()) try self.setFocus(self.panes.items[capture.source.?]);
                 const now = try sys.monotonicMilliseconds();
                 const repeated = if (previous) |click|
                     @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
@@ -887,7 +892,7 @@ const App = struct {
                     } else {
                         self.resize_drag.?.pending = .{ x, y };
                     }
-                    if (released) self.geometry.finishDrag();
+                    if (released) self.geometry.rememberChanges();
                 }
                 if (released) {
                     self.resize_drag = null;
@@ -1217,7 +1222,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                     app.cancelResize();
                     app.cancelSelection();
                     app.size = try sys.Size.get(0);
-                    app.geometry.fit(app.size, app.geometry.gap);
+                    try app.geometry.fit(app.size, app.geometry.gap);
                     var writer: std.Io.Writer.Allocating = .init(allocator);
                     defer writer.deinit();
                     try app.vx.resize(allocator, &writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });

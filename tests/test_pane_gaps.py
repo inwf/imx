@@ -10,6 +10,33 @@ def configure(sessions, horizontal, vertical, mouse=False):
     path.write_text(f"[panes]\nhorizontal_gap = {horizontal}\nvertical_gap = {vertical}\nmouse = {str(mouse).lower()}\n")
 
 
+@pytest.mark.parametrize("direction", ["right", "down"])
+@pytest.mark.parametrize("divide_first", [False, True])
+def test_nested_equal_panes_keep_fixed_gaps_on_resize(sessions, direction, divide_first):
+    configure(sessions, 12, 2)
+    terminal = PaneTerminal(sessions)
+    terminal.split(direction)
+    terminal.visible("1: shell")
+    if divide_first:
+        terminal.focus(0)
+    terminal.split(direction)
+    terminal.visible("2: shell")
+    horizontal = direction == "right"
+    terminal.command("stty size", "before", "28 14\n" if horizontal else "4 98\n")
+    terminal.screen.resize(lines=58, columns=188)
+    terminal.child.setwinsize(58, 188)
+    terminal.command("stty size", "after", "56 36\n" if horizontal else "11 186\n")
+    numbers = (0, 2, 1) if divide_first else (0, 1, 2)
+    spans = (38, 38, 88) if horizontal else (13, 13, 28)
+    position = 0
+    for number, span in zip(numbers, spans if divide_first else reversed(spans)):
+        assert origin(terminal, number) == ((position, 0) if horizontal else (0, position))
+        terminal.focus(number)
+        expected = f"56 {span - 2}\n" if horizontal else f"{span - 2} 186\n"
+        terminal.command("stty size", f"resized-{number}", expected)
+        position += span + (12 if horizontal else 2)
+
+
 def test_gaps_preserve_nested_layout_focus_and_terminal_sizes(sessions):
     configure(sessions, 4, 2)
     terminal = PaneTerminal(sessions)
