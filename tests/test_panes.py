@@ -69,8 +69,10 @@ class PaneTerminal:
 
     def command(self, command, filename, expected):
         path = self.sessions.path / filename
-        self.child.sendline(f"{command} > {shlex.quote(str(path))}")
-        self.wait(lambda: path.exists() and path.read_text() == expected)
+        completed = self.sessions.path / f"done-{time.monotonic_ns()}"
+        self.child.sendline(f"{command} > {shlex.quote(str(path))} && printf done > {shlex.quote(str(completed))}")
+        self.wait(completed.exists)
+        assert path.read_text() == expected, command
 
 
 def test_panes_inherit_directory_and_attach_independent_sessions(sessions):
