@@ -8,7 +8,7 @@ import psutil
 import pytest
 
 from test_panes import PaneTerminal
-from test_pane_resize import origin
+from test_pane_resize import drag, make_grid, origin
 from test_pane_selection import select, selected, text_terminal
 from test_pane_copy import copy_text
 from test_prompt import configuration
@@ -176,6 +176,34 @@ def test_reload_rejects_gaps_exceeding_supported_layout(sessions):
     assert origin(terminal, 1) == (0, 15)
     assert terminal.screen.buffer[15][0].fg == "969cd5"
     terminal.command("stty size", "unchanged-size", "13 98\n")
+
+
+@pytest.mark.parametrize("primary", ["down", "right"])
+def test_reload_rejects_gaps_that_prevent_restoring_separators(sessions, mouse_mode, primary):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, primary)
+    horizontal = primary == "down"
+    for number, source in [(4, 0), (5, 2)]:
+        terminal.focus(source)
+        terminal.split("right" if horizontal else "down")
+        terminal.visible(f"{number}: shell")
+    drag(terminal, (14, 15) if horizontal else (50, 4), (14, 18) if horizontal else (53, 4))
+    terminal.wait(lambda: origin(terminal, 1) == ((0, 18) if horizontal else (53, 0)))
+    initial = [origin(terminal, n) for n in range(6)]
+    terminal.child.sendline("original_pid=$$")
+    environment = pane_environment(terminal)
+    rows, cols = (10, 100) if horizontal else (30, 24)
+    terminal.screen.resize(lines=rows, columns=cols)
+    terminal.child.setwinsize(rows, cols)
+    terminal.wait(lambda: origin(terminal, 1) == ((0, 5) if horizontal else (12, 0)))
+    field = "horizontal_gap = 160" if horizontal else "vertical_gap = 80"
+    configuration(sessions).write_text(f"[panes]\nmouse = true\n{field}\n")
+    result = subprocess.run([str(sessions.binary), "reload"], env=environment, capture_output=True, text=True, timeout=5)
+    terminal.screen.resize(lines=30, columns=100)
+    terminal.child.setwinsize(30, 100)
+    terminal.command('test "$original_pid" = "$$" && printf alive', "restored-shell", "alive")
+    assert result.returncode == 1 and "ReloadLayoutTooLarge" in result.stderr
+    terminal.wait(lambda: [origin(terminal, n) for n in range(6)] == initial)
 
 
 def test_oversized_configuration_diagnostic_preserves_interface(sessions):

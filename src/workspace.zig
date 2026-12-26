@@ -16,7 +16,8 @@ const DirectoryRequest = @import("pane_directory.zig").Request;
 const Rect = render.Rect;
 const Stream = @TypeOf(@as(*vt.Terminal, undefined).vtStream());
 const Handler = @FieldType(Stream, "handler");
-const Axis = enum { right, down };
+const layout = @import("pane_layout.zig");
+const Axis = layout.Axis;
 const Direction = enum {
     left,
     right,
@@ -44,199 +45,6 @@ const CloseRequest = struct {
         sys.close(self.fd);
         self.input.deinit(allocator);
         self.reader.deinit(allocator);
-    }
-};
-
-const Node = struct {
-    rect: Rect,
-    content: union(enum) {
-        pane: *Pane,
-        split: struct {
-            axis: Axis,
-            gap: u16 = 0,
-            first: *Node,
-            second: *Node,
-            ratio: struct { first: u16 = 1, total: u16 = 2 } = .{},
-        },
-    },
-
-    fn minimum(self: *const Node) sys.Size {
-        return switch (self.content) {
-            .pane => .{ .cols = 12, .rows = 5 },
-            .split => |split| blk: {
-                const a = split.first.minimum();
-                const b = split.second.minimum();
-                break :blk if (split.axis == .right) .{ .cols = a.cols + split.gap + b.cols, .rows = @max(a.rows, b.rows) } else .{ .cols = @max(a.cols, b.cols), .rows = a.rows + split.gap + b.rows };
-            },
-        };
-    }
-
-    fn arrange(self: *Node, rect: Rect) void {
-        self.rect = rect;
-        switch (self.content) {
-            .pane => |pane| pane.rect = rect,
-            .split => |split| {
-                var first = rect;
-                var second = rect;
-                const a = split.first.minimum();
-                const b = split.second.minimum();
-                if (split.axis == .right) {
-                    const available = rect.width - split.gap;
-                    first.width = std.math.clamp(@as(u16, @intCast(@as(u32, available) * split.ratio.first / split.ratio.total)), a.cols, available - b.cols);
-                    second.x += first.width + split.gap;
-                    second.width = available - first.width;
-                } else {
-                    const available = rect.height - split.gap;
-                    first.height = std.math.clamp(@as(u16, @intCast(@as(u32, available) * split.ratio.first / split.ratio.total)), a.rows, available - b.rows);
-                    second.y += first.height + split.gap;
-                    second.height = available - first.height;
-                }
-                split.first.arrange(first);
-                split.second.arrange(second);
-            },
-        }
-    }
-
-    fn reloadGaps(self: *Node, horizontal: u16, vertical: u16, apply: bool) !sys.Size {
-        if (self.content == .pane) return .{ .cols = 12, .rows = 5 };
-        const split = &self.content.split;
-        const a = try split.first.reloadGaps(horizontal, vertical, apply);
-        const b = try split.second.reloadGaps(horizontal, vertical, apply);
-        const gap = if (split.axis == .right) horizontal else vertical;
-        const size: sys.Size = if (split.axis == .right)
-            .{ .cols = a.cols + gap + b.cols, .rows = @max(a.rows, b.rows) }
-        else
-            .{ .cols = @max(a.cols, b.cols), .rows = a.rows + gap + b.rows };
-        size.validate() catch return error.ReloadLayoutTooLarge;
-        if (apply) split.gap = gap;
-        return size;
-    }
-
-    fn separator(self: *Node, x: i32, y: i32) ?*Node {
-        if (!self.rect.contains(x, y)) return null;
-        return switch (self.content) {
-            .pane => null,
-            .split => |split| blk: {
-                const coordinate = if (split.axis == .right) x else y;
-                const boundary = if (split.axis == .right) split.second.rect.x else split.second.rect.y;
-                if (coordinate >= @as(i32, boundary) - split.gap - 1 and coordinate <= boundary) break :blk self;
-                break :blk split.first.separator(x, y) orelse split.second.separator(x, y);
-            },
-        };
-    }
-
-    fn resizeTo(self: *Node, x: i32, y: i32, grab_offset: i32) bool {
-        const split = self.content.split;
-        return self.resizeFirst((if (split.axis == .right) x - self.rect.x else y - self.rect.y) - grab_offset - split.gap);
-    }
-
-    fn extent(self: *const Node, axis: Axis) u16 {
-        return if (axis == .right) self.rect.width else self.rect.height;
-    }
-
-    const Edge = struct { span: i32, shrinkable: i32 };
-
-    fn measureEdge(self: *const Node, axis: Axis, start: bool, cross: i32) Edge {
-        if (self.content == .pane) {
-            const span: i32 = self.extent(axis);
-            const minimum_size = self.minimum();
-            return .{ .span = span, .shrinkable = span - (if (axis == .right) minimum_size.cols else minimum_size.rows) };
-        }
-        const split = self.content.split;
-        if (split.axis == axis) return (if (start) split.first else split.second).measureEdge(axis, start, cross);
-
-        // 共用这条边的窗格一起缩放，点击位置决定用哪个窗格计算中点。
-        const first = split.first.measureEdge(axis, start, cross);
-        const second = split.second.measureEdge(axis, start, cross);
-        const boundary: i32 = if (axis == .right) split.second.rect.y else split.second.rect.x;
-        return .{
-            .span = if (cross < boundary - split.gap / 2) first.span else second.span,
-            .shrinkable = @min(first.shrinkable, second.shrinkable),
-        };
-    }
-
-    fn resizeEdge(self: *Node, axis: Axis, start: bool, growth: i32) void {
-        if (self.content == .pane) return;
-        const split = &self.content.split;
-        if (split.axis != axis) {
-            split.first.resizeEdge(axis, start, growth);
-            split.second.resizeEdge(axis, start, growth);
-            return;
-        }
-        // 只改变靠近分隔线的子区域，把另一侧的尺寸保留在新比例中。
-        const first: i32 = split.first.extent(axis);
-        const available: i32 = self.extent(axis) - split.gap;
-        split.ratio = .{ .first = @intCast(first + if (start) growth else 0), .total = @intCast(available + growth) };
-        (if (start) split.first else split.second).resizeEdge(axis, start, growth);
-    }
-
-    fn centerSeparator(self: *Node, x: i32, y: i32) void {
-        const split = &self.content.split;
-        const axis = split.axis;
-        const cross = if (axis == .right) y else x;
-        const a = split.first.measureEdge(axis, false, cross);
-        const b = split.second.measureEdge(axis, true, cross);
-        const desired = @divFloor(b.span - a.span, 2);
-        const growth = std.math.clamp(desired, -a.shrinkable, b.shrinkable);
-        if (growth != 0) {
-            _ = self.resizeFirst(@as(i32, split.first.extent(axis)) + growth);
-            split.first.resizeEdge(axis, false, growth);
-            split.second.resizeEdge(axis, true, -growth);
-        }
-        if (a.span == split.first.extent(axis) and b.span == split.second.extent(axis) and growth == desired) {
-            split.ratio = .{};
-        }
-    }
-
-    fn resizeFirst(self: *Node, desired: i32) bool {
-        const split = &self.content.split;
-        const horizontal = split.axis == .right;
-        const a = split.first.minimum();
-        const b = split.second.minimum();
-        const total = (if (horizontal) self.rect.width else self.rect.height) - split.gap;
-        const first: u16 = @intCast(std.math.clamp(desired, if (horizontal) a.cols else a.rows, total - (if (horizontal) b.cols else b.rows)));
-        if (first == (if (horizontal) split.first.rect.width else split.first.rect.height)) return false;
-        split.ratio = .{ .first = first, .total = total };
-        return true;
-    }
-
-    fn resizeTarget(self: *Node, pane: *Pane, edge: Direction) ?*Node {
-        if (self.content == .pane) return null;
-        const split = self.content.split;
-        const first = split.first.find(pane) != null;
-        const child = if (first) split.first else split.second;
-        if (child.resizeTarget(pane, edge)) |target| return target;
-        const axis: Axis = if (edge == .left or edge == .right) .right else .down;
-        const before = edge == .left or edge == .up;
-        return if (split.axis == axis and first != before) self else null;
-    }
-
-    fn find(self: *Node, pane: *Pane) ?*Node {
-        return switch (self.content) {
-            .pane => |value| if (value == pane) self else null,
-            .split => |split| split.first.find(pane) orelse split.second.find(pane),
-        };
-    }
-
-    fn remove(self: *Node, allocator: std.mem.Allocator, pane: *Pane) bool {
-        switch (self.content) {
-            .pane => |value| return value == pane,
-            .split => |split| {
-                const gone, const kept = if (split.first.remove(allocator, pane)) .{ split.first, split.second } else if (split.second.remove(allocator, pane)) .{ split.second, split.first } else return false;
-                self.content = kept.content;
-                allocator.destroy(gone);
-                allocator.destroy(kept);
-                return false;
-            },
-        }
-    }
-
-    fn deinit(self: *Node, allocator: std.mem.Allocator) void {
-        if (self.content == .split) {
-            self.content.split.first.deinit(allocator);
-            self.content.split.second.deinit(allocator);
-        }
-        allocator.destroy(self);
     }
 };
 
@@ -441,14 +249,14 @@ const App = struct {
     size: sys.Size,
     panes: std.ArrayList(*Pane) = .empty,
     next_id: usize = 1,
-    root: *Node = undefined,
+    geometry: layout.Layout = undefined,
     focused: *Pane = undefined,
     mouse_pane: ?*Pane = null,
     mouse_enabled: bool,
     confirm_session_close: bool,
     mouse_mode: MouseMode = .none,
-    resize_drag: ?struct { node: ?*Node, grab_offset: i32, pending: ?[2]i32 = null } = null,
-    separator_click: ?struct { node: *Node, x: i32, y: i32, time: i64, repeated: bool } = null,
+    resize_drag: ?struct { capture: ?layout.Drag, pending: ?layout.Point = null } = null,
+    separator_click: ?struct { x: i32, y: i32, time: i64, repeated: bool } = null,
     selection_drag: ?struct { pane: ?*Pane } = null,
     zoomed: bool = false,
     dirty: bool = false,
@@ -458,8 +266,6 @@ const App = struct {
     offset: [2]u16 = .{ 0, 0 },
     vx: vaxis.Vaxis,
     focused_border_color: vaxis.Color,
-    horizontal_gap: u16,
-    vertical_gap: u16,
     output: protocol.Queue = .{ .limit = 16 * 1024 * 1024 },
     keys: keyboard.Input,
     keyboard_flags: u5 = 5,
@@ -482,14 +288,15 @@ const App = struct {
         for (self.panes.items) |pane| if (pane.attached) |state| {
             if (!state.value.reloadable) return self.reload_listener.respond(self.allocator, "imx: ReloadUnsupportedByClient\n");
         };
-        const gaps_changed = self.horizontal_gap != preferences.horizontal_gap or self.vertical_gap != preferences.vertical_gap;
-        if (gaps_changed) _ = self.root.reloadGaps(preferences.horizontal_gap, preferences.vertical_gap, false) catch {
+        const gaps = [2]u16{ preferences.horizontal_gap, preferences.vertical_gap };
+        const gaps_changed = !std.meta.eql(self.geometry.gap, gaps);
+        self.cancelResize();
+        if (gaps_changed) self.geometry.fit(self.size, gaps) catch {
             return self.reload_listener.respond(self.allocator, "imx: Pane gaps exceed the supported layout size (ReloadLayoutTooLarge).\n");
         };
         const packet = try std.json.Stringify.valueAlloc(self.allocator, context.Options{ .keybindings = preferences.keybindings, .mouse_enabled = preferences.mouse_enabled }, .{});
         if (self.configuration_packet) |previous| self.allocator.free(previous);
         self.configuration_packet = packet;
-        self.cancelResize();
         self.cancelSelection();
         self.mouse_pane = null;
         self.keys.bindings = preferences.keybindings;
@@ -498,16 +305,11 @@ const App = struct {
         if (!self.confirm_session_close) self.cancelConfirmation(self.focused);
         const rgb = preferences.focused_border_color;
         self.focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } };
-        self.horizontal_gap = preferences.horizontal_gap;
-        self.vertical_gap = preferences.vertical_gap;
         for (self.panes.items) |pane| if (pane.attached) |*state| {
             state.value.detach = preferences.keybindings.detach;
             pane.options_pending = true;
         };
-        if (gaps_changed) {
-            _ = try self.root.reloadGaps(self.horizontal_gap, self.vertical_gap, true);
-            try self.arrange();
-        }
+        if (gaps_changed) try self.arrange();
         self.dirty = true;
         self.repaint = true;
         return self.reload_listener.respond(self.allocator, "ok");
@@ -558,13 +360,14 @@ const App = struct {
         return pane;
     }
 
+    fn focusedIndex(self: *const App) usize {
+        return std.mem.indexOfScalar(*Pane, self.panes.items, self.focused).?;
+    }
+
     fn arrange(self: *App) !void {
-        const minimum = self.root.minimum();
-        const canvas: Rect = .{ .width = @max(self.size.cols, minimum.cols), .height = @max(self.size.rows, minimum.rows) };
-        self.root.arrange(canvas);
+        for (self.panes.items, 0..) |pane, i| pane.rect = self.geometry.rect(i);
         if (self.zoomed) {
-            const focused_minimum = self.root.find(self.focused).?.minimum();
-            self.focused.rect = .{ .width = @max(self.size.cols, focused_minimum.cols), .height = @max(self.size.rows, focused_minimum.rows) };
+            self.focused.rect = .{ .width = @max(self.size.cols, layout.minimum[0]), .height = @max(self.size.rows, layout.minimum[1]) };
         }
         self.updateOffset();
         for (self.panes.items) |pane| {
@@ -583,9 +386,9 @@ const App = struct {
 
     fn updateOffset(self: *App) void {
         const previous = self.offset;
-        const canvas = if (self.zoomed) self.focused.rect else self.root.rect;
+        const canvas = if (self.zoomed) self.focused.rect else self.geometry.canvas();
         const active = self.focused.rect;
-        const dragging = if (self.resize_drag) |drag| drag.node != null else false;
+        const dragging = if (self.resize_drag) |drag| drag.capture != null else false;
         self.offset = .{
             @min(if (dragging) self.offset[0] else active.x, canvas.width - self.size.cols),
             @min(if (dragging) self.offset[1] else active.y, canvas.height - self.size.rows),
@@ -598,17 +401,22 @@ const App = struct {
         try self.setZoom(false);
         self.cancelResize();
         self.cancelSelection();
+        try self.setFocus(pane);
+        self.updateOffset();
+    }
+
+    fn setFocus(self: *App, pane: *Pane) !void {
+        if (self.focused == pane) return;
         if (!self.mouse_enabled) self.mouse_pane = null;
         if (self.focused.term.modes.get(.focus_event)) try self.focused.input.append(self.allocator, "\x1b[O");
         self.focused = pane;
         if (pane.term.modes.get(.focus_event)) try pane.input.append(self.allocator, "\x1b[I");
-        self.updateOffset();
         self.dirty = true;
         self.next_frame = 0;
     }
 
     fn focusDirection(self: *App, direction: Direction) !void {
-        const active = if (self.zoomed) self.root.find(self.focused).?.rect else self.focused.rect;
+        const active = self.geometry.rect(self.focusedIndex());
         const horizontal = direction == .left or direction == .right;
         const backward = direction == .left or direction == .up;
         const start: i32 = if (horizontal) active.x else active.y;
@@ -632,7 +440,8 @@ const App = struct {
                 @intCast(@max(0, @max(other_cross_start * 2 - center, center - other_cross_end * 2))),
                 @abs(center - other_cross_start - other_cross_end),
             };
-            if (std.mem.order(u32, &score, &best) == .lt) {
+            const order = std.mem.order(u32, &score, &best);
+            if (order == .lt or (order == .eq and (if (horizontal) rect.y < target.?.rect.y else rect.x < target.?.rect.x))) {
                 best = score;
                 target = pane;
             }
@@ -651,13 +460,11 @@ const App = struct {
         try self.setZoom(false);
         const horizontal = direction == .left or direction == .right;
         const edge = if (resize == .grow) direction else direction.opposite();
-        const target = self.root.resizeTarget(self.focused, edge) orelse return;
         self.cancelResize();
         self.cancelSelection();
-        const first = target.content.split.first.rect;
-        const current: i32 = if (horizontal) first.width else first.height;
+        const axis: Axis = if (horizontal) .right else .down;
         const step: i32 = if (direction == .left or direction == .up) -1 else 1;
-        if (target.resizeFirst(current + step)) try self.arrange();
+        if (self.geometry.resize(self.focusedIndex(), axis, edge == .left or edge == .up, step)) try self.arrange();
     }
 
     fn remove(self: *App, index: usize) !void {
@@ -665,13 +472,16 @@ const App = struct {
         self.cancelSelection();
         const pane = self.panes.items[index];
         self.cancelConfirmation(pane);
-        if (self.panes.items.len > 1) _ = self.root.remove(self.allocator, pane);
+        self.geometry.remove(index);
         _ = self.panes.orderedRemove(index);
         if (pane == self.focused or self.panes.items.len < 2) self.zoomed = false;
         if (self.mouse_pane == pane) self.mouse_pane = null;
         if (self.panes.items.len > 0 and self.focused == pane) self.focused = self.panes.items[@min(index, self.panes.items.len - 1)];
         pane.deinit();
-        if (self.panes.items.len > 0) try self.arrange();
+        if (self.panes.items.len > 0) {
+            try self.geometry.fit(self.size, self.geometry.gap);
+            try self.arrange();
+        }
     }
 
     fn closeRequested(self: *App) !void {
@@ -717,8 +527,8 @@ const App = struct {
         if (selected.directory_request != null or selected.starting != null) return self.message("This pane is still starting.");
         try self.setZoom(false);
         const rect = selected.rect;
-        const gap = if (axis == .right) self.horizontal_gap else self.vertical_gap;
-        if (rect.width > self.size.cols or rect.height > self.size.rows or rect.width < (if (axis == .right) 24 + gap else 12) or rect.height < (if (axis == .down) 10 + gap else 5)) {
+        const index = self.focusedIndex();
+        if (rect.width > self.size.cols or rect.height > self.size.rows or !self.geometry.canSplit(index, axis)) {
             try self.message("Not enough space to split this pane.");
             return;
         }
@@ -731,21 +541,12 @@ const App = struct {
             self.allocator.free(selected.cwd);
             selected.cwd = path;
         }
-        const node = self.root.find(selected).?;
-        const first = try self.allocator.create(Node);
-        var committed = false;
-        defer if (!committed) self.allocator.destroy(first);
-        const second = try self.allocator.create(Node);
-        defer if (!committed) self.allocator.destroy(second);
         const pane = self.create(selected.cwd, .{ .cols = rect.width - 2, .rows = rect.height - 2 }, null, request) catch |err| return self.splitFailure(err);
         request = null;
         pane.directory_source = selected.id;
-        first.* = .{ .rect = rect, .content = .{ .pane = selected } };
-        second.* = .{ .rect = rect, .content = .{ .pane = pane } };
         self.cancelResize();
         self.cancelSelection();
-        node.content = .{ .split = .{ .axis = axis, .gap = gap, .first = first, .second = second } };
-        committed = true;
+        try self.geometry.split(self.allocator, index, axis);
         try self.arrange();
         try self.focus(pane);
     }
@@ -1016,15 +817,21 @@ const App = struct {
 
     fn cancelResize(self: *App) void {
         self.separator_click = null;
-        if (self.resize_drag) |*drag| drag.node = null;
+        if (self.resize_drag) |*drag| {
+            if (drag.capture == null) return;
+            self.geometry.rememberChanges();
+            drag.capture = null;
+            self.updateOffset();
+        }
     }
 
     fn flushResize(self: *App) !void {
         const drag = if (self.resize_drag) |*value| value else return;
         const position = drag.pending orelse return;
         drag.pending = null;
-        const node = drag.node orelse return;
-        if (node.resizeTo(position[0], position[1], drag.grab_offset)) try self.arrange();
+        const capture = drag.capture orelse return;
+        self.geometry.dragTo(capture, position);
+        try self.arrange();
     }
 
     fn cancelSelection(self: *App) void {
@@ -1052,20 +859,21 @@ const App = struct {
         if (mouse.type == .press and mouse.button != .left) self.separator_click = null;
         if (mouse.type == .press and mouse.button == .left) {
             const previous = if (self.resize_drag == null) self.separator_click else null;
-            self.separator_click = null;
+            self.cancelResize();
             self.resize_drag = null;
             self.cancelSelection();
             self.selection_drag = null;
-            if (!self.zoomed) if (self.root.separator(x, y)) |node| {
-                const divider = node.content.split;
+            if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y })) |capture| {
+                // 鼠标按下和松开使用同一视口，结束拖动后再滚动到新焦点。
+                if (capture.outer()) try self.setFocus(self.panes.items[capture.source.?]);
                 const now = try sys.monotonicMilliseconds();
                 const repeated = if (previous) |click|
-                    click.node == node and @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
+                    @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
                 else
                     false;
-                self.separator_click = .{ .node = node, .x = x, .y = y, .time = now, .repeated = repeated };
+                if (!capture.outer()) self.separator_click = .{ .x = x, .y = y, .time = now, .repeated = repeated };
                 self.mouse_pane = null;
-                self.resize_drag = .{ .node = node, .grab_offset = if (divider.axis == .right) x - divider.second.rect.x else y - divider.second.rect.y };
+                self.resize_drag = .{ .capture = capture };
                 return;
             };
         }
@@ -1075,15 +883,16 @@ const App = struct {
                 if (self.separator_click) |click| {
                     if (x != click.x or y != click.y) self.separator_click = null;
                 }
-                if (drag.node) |node| {
+                if (drag.capture) |capture| {
                     if (released and self.separator_click != null and self.separator_click.?.repeated) {
-                        node.centerSeparator(x, y);
+                        self.geometry.center(capture);
                         self.separator_click = null;
                     } else if (released) {
-                        _ = node.resizeTo(x, y, drag.grab_offset);
+                        self.geometry.dragTo(capture, .{ x, y });
                     } else {
                         self.resize_drag.?.pending = .{ x, y };
                     }
+                    if (released) self.geometry.rememberChanges();
                 }
                 if (released) {
                     self.resize_drag = null;
@@ -1295,7 +1104,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     const rgb = preferences.focused_border_color;
     var reload_listener = try reload.Listener.init(allocator);
     defer reload_listener.deinit(allocator);
-    var app: App = .{ .allocator = allocator, .io = io, .environ = environ, .executable = executable[0..length], .termios = undefined, .size = try sys.Size.get(0), .vx = try vaxis.init(io, allocator, &environment, .{}), .mouse_enabled = preferences.mouse_enabled, .confirm_session_close = preferences.confirm_session_close, .focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } }, .horizontal_gap = preferences.horizontal_gap, .vertical_gap = preferences.vertical_gap, .keys = .{ .bindings = preferences.keybindings, .workspace = true, .report_events = true }, .frame_writer = .init(allocator), .reload_listener = &reload_listener };
+    var app: App = .{ .allocator = allocator, .io = io, .environ = environ, .executable = executable[0..length], .termios = undefined, .size = try sys.Size.get(0), .vx = try vaxis.init(io, allocator, &environment, .{}), .mouse_enabled = preferences.mouse_enabled, .confirm_session_close = preferences.confirm_session_close, .focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } }, .keys = .{ .bindings = preferences.keybindings, .workspace = true, .report_events = true }, .frame_writer = .init(allocator), .reload_listener = &reload_listener };
     defer {
         var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
@@ -1317,11 +1126,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     defer sys.unblockSignals() catch @panic("failed to restore workspace signals");
     const cwd = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd);
-    const initial = try app.create(cwd, .{ .cols = @max(app.size.cols, 12) - 2, .rows = @max(app.size.rows, 5) - 2 }, name, null);
+    app.geometry = try layout.Layout.init(allocator, app.size, .{ preferences.horizontal_gap, preferences.vertical_gap });
+    defer app.geometry.deinit(allocator);
+    const canvas = app.geometry.canvas();
+    const initial = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, name, null);
     app.focused = initial;
-    app.root = try allocator.create(Node);
-    app.root.* = .{ .rect = initial.rect, .content = .{ .pane = initial } };
-    defer app.root.deinit(allocator);
     var raw = app.termios;
     c.cfmakeraw(&raw);
     _ = try sys.check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(workspace)");
@@ -1413,6 +1222,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                     app.cancelResize();
                     app.cancelSelection();
                     app.size = try sys.Size.get(0);
+                    try app.geometry.fit(app.size, app.geometry.gap);
                     var writer: std.Io.Writer.Allocating = .init(allocator);
                     defer writer.deinit();
                     try app.vx.resize(allocator, &writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
