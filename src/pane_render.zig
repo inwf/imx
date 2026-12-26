@@ -92,6 +92,7 @@ pub const Cache = struct {
 
     rows: std.ArrayList(Row) = .empty,
     columns: usize = 0,
+    rect: ?Rect = null,
     foreground: ?vt.color.RGB = null,
     background: ?vt.color.RGB = null,
     reverse: bool = false,
@@ -104,6 +105,20 @@ pub const Cache = struct {
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
         for (self.rows.items) |*row| row.text.deinit(allocator);
         self.rows.deinit(allocator);
+    }
+
+    // 绘制新布局前清空移动过的窗格，避免旧边框留在间距内。
+    pub fn clearMoved(self: *Cache, screen: *vaxis.Screen, rect: Rect, offset: [2]u16) void {
+        const old = self.rect orelse return;
+        if (std.meta.eql(old, rect)) return;
+        self.rect = null;
+        const left = @min(screen.width, old.x -| offset[0]);
+        const right = @min(screen.width, (old.x + old.width) -| offset[0]);
+        const bottom = @min(screen.height, (old.y + old.height) -| offset[1]);
+        for (@min(bottom, old.y -| offset[1])..bottom) |y| {
+            const start = y * screen.width;
+            @memset(screen.buf[start + left .. start + right], .{});
+        }
     }
 };
 
@@ -156,9 +171,11 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
         .bg = if (background) |rgb| .{ .rgb = .{ rgb.r, rgb.g, rgb.b } } else .default,
         .reverse = reverse,
     };
-    const full = screen_cleared or state.dirty == .full or cache.rows.items.len != state.row_data.len or cache.columns != state.cols or
+    const cleared = screen_cleared or cache.rect == null;
+    cache.rect = rect;
+    const full = cleared or state.dirty == .full or cache.rows.items.len != state.row_data.len or cache.columns != state.cols or
         !std.meta.eql(cache.foreground, foreground) or !std.meta.eql(cache.background, background) or cache.reverse != reverse;
-    if (full and !screen_cleared) for (0..rect.height - 2) |y| clearRow(screen, rect, offset, y);
+    if (full and !cleared) for (0..rect.height - 2) |y| clearRow(screen, rect, offset, y);
     if (full or cache.selected != selected or cache.zoomed != zoomed or !std.meta.eql(cache.border_color, focused_border_color) or !std.mem.eql(u8, cache.title[0..cache.title_len], title)) {
         @memcpy(cache.title[0..title.len], title);
         cache.title_len = title.len;
@@ -181,6 +198,8 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
         const cells = source.cells;
         var visible = @min(cells.len, rect.width - 2);
         const raw = cells.items(.raw);
+        // 拖动期间保留上一帧的完整字符，避免宽字符或光标覆盖新的边框。
+        if (visible > 0 and raw[visible - 1].wide == .wide) visible -= 1;
         // 行已经清空，默认颜色下无需再写入行尾的空白单元。
         if (foreground == null and background == null and !reverse and source.selection == null) {
             while (visible > 0 and raw[visible - 1].isZero()) visible -= 1;
@@ -264,7 +283,7 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
         if (state.cursor.viewport) |cursor| {
             const x = @as(i32, rect.x) + 1 + cursor.x - offset[0];
             const y = @as(i32, rect.y) + 1 + cursor.y - offset[1];
-            if (x >= 0 and y >= 0 and x < screen.width and y < screen.height) {
+            if (cursor.x < rect.width - 2 and cursor.y < rect.height - 2 and x >= 0 and y >= 0 and x < screen.width and y < screen.height) {
                 screen.cursor = .{ .col = @intCast(x), .row = @intCast(y) };
                 screen.cursor_vis = state.cursor.visible;
                 screen.cursor_shape = switch (state.cursor.visual_style) {
@@ -362,6 +381,37 @@ test "pane rendering retains text through partial updates and clears wide cells"
     try draw(allocator, &cache, &screen, &term, &state, .{ .x = 6, .width = 8, .height = 6 }, .{ 0, 0 }, true, false, .{ .index = 6 }, "test", true);
     try std.testing.expectEqualStrings("界", screen.readCell(7, 1).?.char.grapheme);
     try std.testing.expectEqualStrings(" ", screen.readCell(1, 1).?.char.grapheme);
+}
+
+test "dragging clips wide characters and the cursor and clears old borders before reflow" {
+    const allocator = std.testing.allocator;
+    var term = try vt.Terminal.init(std.testing.io, allocator, .{ .cols = 14, .rows = 4 });
+    defer term.deinit(allocator);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("123456789中\x1b[?25h");
+    var state: State = .{};
+    defer state.deinit(allocator);
+    try state.update(allocator, &term);
+    var cache: Cache = .{};
+    defer cache.deinit(allocator);
+    var screen = try vaxis.Screen.init(allocator, .{ .cols = 16, .rows = 6, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const wide: Rect = .{ .width = 16, .height = 6 };
+    const narrow: Rect = .{ .width = 12, .height = 6 };
+    for ([_]Rect{ wide, narrow, wide }) |rect| {
+        cache.clearMoved(&screen, rect, .{ 0, 0 });
+        try draw(allocator, &cache, &screen, &term, &state, rect, .{ 0, 0 }, true, false, .default, "test", false);
+        try std.testing.expectEqualStrings("9", screen.readCell(9, 1).?.char.grapheme);
+        try std.testing.expectEqualStrings("│", screen.readCell(rect.width - 1, 1).?.char.grapheme);
+        try std.testing.expectEqual(rect.width == wide.width, screen.cursor_vis);
+        if (rect.width == wide.width) {
+            try std.testing.expectEqualStrings("中", screen.readCell(10, 1).?.char.grapheme);
+        } else {
+            try std.testing.expectEqualStrings(" ", screen.readCell(10, 1).?.char.grapheme);
+            try std.testing.expectEqualStrings(" ", screen.readCell(15, 0).?.char.grapheme);
+        }
+    }
 }
 
 test "pane hyperlinks follow captured text through updates scrolling and resize" {
