@@ -84,6 +84,27 @@ def test_independent_segments_fit_at_minimum_size(sessions, primary):
 
 
 @pytest.mark.parametrize("primary", ["right", "down"])
+def test_close_preserves_independent_row_proportions(sessions, primary):
+    terminal = PaneTerminal(sessions)
+    upper_right, lower_left = make_grid(terminal, primary)
+    drag(terminal, (50, 22), (70, 22))
+    terminal.wait(lambda: origin(terminal, 2) == (70, 15))
+    terminal.focus(upper_right)
+    terminal.screen.resize(lines=30, columns=24)
+    terminal.child.setwinsize(30, 24)
+    terminal.wait(lambda: origin(terminal, 2) == (12, 15))
+    terminal.child.send("\x1bw")
+    terminal.wait(lambda: origin(terminal, upper_right) is None)
+    terminal.screen.resize(lines=30, columns=100)
+    terminal.child.setwinsize(30, 100)
+    terminal.focus(lower_left)
+    terminal.command("stty size", "restored-lower-left", "13 68\n")
+    assert origin(terminal, 2) == (70, 15)
+    terminal.focus(0)
+    terminal.command("stty size", "expanded-upper", "13 98\n")
+
+
+@pytest.mark.parametrize("primary", ["right", "down"])
 def test_close_preserves_other_axis_proportions(sessions, primary):
     terminal = PaneTerminal(sessions)
     terminal.split(primary)

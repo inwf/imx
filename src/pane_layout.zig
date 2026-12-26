@@ -8,6 +8,7 @@ pub const minimum = [2]u16{ 12, 5 };
 const max_in_line = @max(Size.max_cols / minimum[0], Size.max_rows / minimum[1]);
 const axes = [2]usize{ 0, 1 };
 const Extent = [2]u16;
+const maximum = Extent{ Size.max_cols, Size.max_rows };
 
 // 右侧和下侧的间距计入区间，因而相邻窗格共享同一个坐标。绘制时扣除间距。
 const Span = struct {
@@ -88,6 +89,10 @@ const Scale = struct {
         span: Span,
         required: u16 = 0,
         mapped: u16 = 0,
+        limit: u16 = undefined,
+        fixed: bool = false,
+        saved: ?u16 = null,
+        changed: bool = false,
     };
 
     edges: std.ArrayList(Edge) = .empty,
@@ -132,24 +137,34 @@ const Scale = struct {
         return need;
     }
 
-    // 只考虑覆盖整段边界的分隔线，逐层扣除对应区域内的固定间距。
+    // 已经确定位置的外层分隔线给出局部区域的起点和终点。
     fn target(self: *const Scale, cut: Cut, extent: u16, total: u16, old_gap: u16, gap: u16) u16 {
-        if (cut.position == 0) return 0;
-        if (cut.position == extent) return total;
         var points: [max_in_line + 1]u16 = undefined;
         points[0] = 0;
         var last: usize = 1;
         var index: usize = 0;
+        var dest: Span = .{ .start = 0, .end = total };
+        var right_edge = extent;
         for (self.cuts.items) |other| {
             if (other.position == 0 or other.position == extent) continue;
             if (other.span.start > cut.span.start or other.span.end < cut.span.end) continue;
+            if (other.fixed) {
+                if (other.position < cut.position) {
+                    points[0] = other.position;
+                    dest.start = other.mapped;
+                    last = 1;
+                    continue;
+                }
+                right_edge = other.position;
+                dest.end = other.mapped;
+                break;
+            }
             if (other.position == cut.position) index = last;
             points[last] = other.position;
             last += 1;
         }
-        points[last] = extent;
+        points[last] = right_edge;
         var first: usize = 0;
-        var dest: Span = .{ .start = 0, .end = total };
         while (true) {
             const source = Span{ .start = points[first], .end = points[last] };
             const center = source.start + source.length() / 2;
@@ -185,15 +200,67 @@ const Scale = struct {
         }
     }
 
-    fn project(self: *Scale, axis: usize, extent: u16, total: u16, old_gap: u16, gap: u16, offset: u16) void {
-        for (self.cuts.items) |*cut| {
-            cut.mapped = @min(total - cut.required, self.target(cut.*, extent, total, old_gap, gap));
-        }
+    // 同一批分隔线确定位置后，沿窗格两端传播上下限，后续调整仅使用剩余空间。
+    fn constrain(self: *Scale, distance: u16) void {
         for (self.edges.items) |edge| {
             if (!edge.start) continue;
             const start = self.cuts.items[edge.tile.start_cut].mapped;
             const end = &self.cuts.items[edge.tile.end_cut];
-            end.mapped = @max(end.mapped, start + minimum[axis] + gap);
+            end.mapped = @max(end.mapped, start + distance);
+        }
+        for (self.cuts.items) |*cut| {
+            if (cut.fixed) cut.limit = cut.mapped;
+        }
+        var i = self.edges.items.len;
+        while (i != 0) {
+            i -= 1;
+            const edge = self.edges.items[i];
+            if (!edge.start) continue;
+            const start = &self.cuts.items[edge.tile.start_cut];
+            const end = self.cuts.items[edge.tile.end_cut];
+            start.limit = @min(start.limit, end.limit - distance);
+        }
+    }
+
+    fn preserve(self: *Scale, axis: usize) void {
+        for (self.edges.items) |edge| {
+            const tile = edge.tile;
+            const cut = &self.cuts.items[if (edge.start) tile.start_cut else tile.end_cut];
+            const previous = if (edge.start) tile.previous[axis].start else tile.previous[axis].end;
+            const saved = if (edge.start) tile.reference[axis].start else tile.reference[axis].end;
+            if (previous != edge.position or (cut.saved != null and cut.saved.? != saved)) cut.changed = true;
+            cut.saved = saved;
+        }
+    }
+
+    fn project(self: *Scale, axis: usize, extent: u16, total: u16, old_gap: u16, gap: u16, offset: u16) void {
+        const distance = minimum[axis] + gap;
+        for (self.cuts.items) |*cut| {
+            cut.limit = total - cut.required;
+            if (cut.position == 0 or cut.position == extent) {
+                cut.mapped = if (cut.position == 0) 0 else total;
+                cut.fixed = true;
+            } else if (!cut.changed and cut.saved != null) {
+                cut.mapped = @min(cut.limit, cut.saved.?);
+                cut.fixed = true;
+            }
+        }
+        self.constrain(distance);
+        while (true) {
+            var longest: u16 = 0;
+            for (self.cuts.items) |cut| {
+                if (!cut.fixed) longest = @max(longest, cut.span.length());
+            }
+            if (longest == 0) break;
+            for (self.cuts.items) |*cut| {
+                if (cut.fixed or cut.span.length() != longest) continue;
+                const desired = self.target(cut.*, extent, total, old_gap, gap);
+                cut.mapped = std.math.clamp(desired, cut.mapped, cut.limit);
+            }
+            for (self.cuts.items) |*cut| {
+                if (cut.span.length() == longest) cut.fixed = true;
+            }
+            self.constrain(distance);
         }
         for (self.edges.items) |edge| {
             if (!edge.start) continue;
@@ -239,23 +306,19 @@ pub const Layout = struct {
         return .{ .x = box[0].start, .y = box[1].start, .width = box[0].length() - self.gap[0], .height = box[1].length() - self.gap[1] };
     }
 
-    fn remember(self: *Layout, axis: usize) void {
-        self.saveAxis(axis);
-        // 缩放可能产生新的交点。只有新邻居在另一方向的参考边界无法衔接时才更新该方向。
-        const cross = 1 - axis;
-        for (self.tiles.items) |tile| {
-            if (tile.box[cross].start == 0) continue;
-            for (self.tiles.items) |other| {
-                if (other.box[cross].end != tile.box[cross].start or !other.box[axis].overlaps(tile.box[axis])) continue;
-                if (other.reference[cross].end != tile.reference[cross].start) return self.saveAxis(cross);
-            }
-        }
+    fn snapshot(self: *Layout) void {
+        for (self.tiles.items) |*tile| tile.previous = tile.box;
     }
 
-    fn saveAxis(self: *Layout, axis: usize) void {
-        for (self.tiles.items) |*tile| tile.reference[axis] = tile.box[axis];
-        self.reference_extent[axis] = self.extent[axis];
-        self.reference_gap[axis] = self.gap[axis];
+    fn minimumExtent(self: *Layout, axis: usize, gap: u16) u16 {
+        return self.scale.build(self.tiles.items, axis, null, minimum[axis] + gap);
+    }
+
+    fn validateReference(self: *Layout, gap: Extent) !void {
+        for (self.tiles.items) |*tile| tile.projected = tile.reference;
+        for (axes) |axis| {
+            if (self.minimumExtent(axis, gap[axis]) > maximum[axis] + gap[axis]) return error.InvalidTerminalSize;
+        }
     }
 
     fn project(self: *Layout, available: Extent, gap: Extent, first: usize) Extent {
@@ -264,7 +327,7 @@ pub const Layout = struct {
         // 一个方向的移动可以把十字交点变成 T 形交点，另一个方向要按更新后的邻接关系计算。
         for ([_]usize{ first, 1 - first }) |axis| {
             if (available[axis] == self.reference_extent[axis] and gap[axis] == self.reference_gap[axis]) continue;
-            const need = self.scale.build(self.tiles.items, axis, null, minimum[axis] + gap[axis]);
+            const need = self.minimumExtent(axis, gap[axis]);
             extent[axis] = @max(available[axis], need);
             self.scale.project(axis, self.reference_extent[axis], extent[axis], self.reference_gap[axis], gap[axis], 0);
         }
@@ -272,6 +335,8 @@ pub const Layout = struct {
     }
 
     pub fn fit(self: *Layout, size: Size, gap: Extent) !void {
+        // 缩小时临时重合的分隔线在恢复窗口后会再次分离。
+        if (!std.meta.eql(gap, self.gap)) try self.validateReference(gap);
         const available = Extent{ size.cols + gap[0], size.rows + gap[1] };
         var extent = self.project(available, gap, 0);
         // 两个方向同时缩放时，错开的边可能重新相交。选择能让更多窗格留在视口内的布局。
@@ -302,11 +367,11 @@ pub const Layout = struct {
 
     pub fn split(self: *Layout, allocator: std.mem.Allocator, index: usize, direction: Axis) !void {
         const axis = @backingInt(direction);
-        const tile = self.tiles.items[index];
         try self.scale.reserve(allocator, self.tiles.items.len + 1);
-        try self.tiles.append(allocator, tile);
+        self.snapshot();
+        try self.tiles.append(allocator, self.tiles.items[index]);
         self.divide(index, index, self.tiles.items.len - 1, axis);
-        self.remember(axis);
+        self.rememberChanges();
     }
 
     fn divide(self: *Layout, target: usize, first: usize, second: usize, axis: usize) void {
@@ -421,8 +486,9 @@ pub const Layout = struct {
         const position = if (start) box[axis].start else box[axis].end;
         if (position == 0 or position == self.extent[axis]) return false;
         const line = self.connected(axis, position, box[1 - axis]);
+        self.snapshot();
         if (!self.move(line, step)) return false;
-        self.remember(axis);
+        self.rememberChanges();
         return true;
     }
 
@@ -469,8 +535,7 @@ pub const Layout = struct {
         const height = minimum[1] + self.gap[1];
         var counts: [max_in_line]u16 = @splat(0);
         var rows: u16 = 0;
-        for (self.tiles.items, 0..) |*tile, i| {
-            tile.previous = tile.box;
+        for (self.tiles.items, 0..) |tile, i| {
             if (i == index or !region[0].overlaps(tile.box[0]) or !region[1].overlaps(tile.box[1])) continue;
             const row = (tile.box[1].start - region[1].start) / height;
             if (counts[row] == 0) rows += 1;
@@ -501,7 +566,7 @@ pub const Layout = struct {
     }
 
     pub fn remove(self: *Layout, index: usize) void {
-        for (self.tiles.items) |*tile| tile.previous = tile.box;
+        self.snapshot();
         if (self.tiles.items.len > 1) self.vacate(index);
         _ = self.tiles.orderedRemove(index);
         self.rememberChanges();
@@ -537,7 +602,7 @@ pub const Layout = struct {
         for (axes) |axis| {
             if (drag.lines[axis]) |*line| line.* = self.connected(axis, line.position, line.span);
         }
-        for (self.tiles.items) |*tile| tile.previous = tile.box;
+        self.snapshot();
         return drag;
     }
 
@@ -545,15 +610,38 @@ pub const Layout = struct {
         for (self.tiles.items) |*tile| tile.box = tile.previous;
     }
 
+    // 窗口缩小时，将改动映射回参考尺寸，独立且未移动的分隔线保留各自的参考位置。
+    fn rememberAxis(self: *Layout, axis: usize, changed: bool) void {
+        const old = self.reference_extent[axis];
+        const current = self.extent[axis];
+        const gap = self.reference_gap[axis];
+        if (current == old and self.gap[axis] == gap) return;
+        if ((!changed or current < old or self.gap[axis] > gap) and self.minimumExtent(axis, gap) <= old) {
+            self.scale.preserve(axis);
+            self.scale.project(axis, current, old, self.gap[axis], gap, 0);
+            // 恢复分隔线可能使另一方向的两段边界相连，必须容得下当前间距。
+            const cross = 1 - axis;
+            if (self.gap[cross] <= self.reference_gap[cross] or
+                self.minimumExtent(cross, self.gap[cross]) <= maximum[cross] + self.gap[cross]) return;
+            for (self.tiles.items) |*tile| tile.projected[axis] = tile.box[axis];
+        }
+        self.reference_extent[axis] = current;
+        self.reference_gap[axis] = self.gap[axis];
+    }
+
     pub fn rememberChanges(self: *Layout) void {
-        for (axes) |axis| {
-            for (self.tiles.items) |tile| {
-                if (!std.meta.eql(tile.previous[axis], tile.box[axis])) {
-                    self.remember(axis);
-                    break;
-                }
+        var changed = [2]bool{ false, false };
+        for (self.tiles.items) |*tile| {
+            tile.projected = tile.box;
+            for (axes) |axis| {
+                if (!std.meta.eql(tile.previous[axis], tile.box[axis])) changed[axis] = true;
             }
         }
+        if (!changed[0] and !changed[1]) return;
+        const first: usize = if (changed[0]) 0 else 1;
+        self.rememberAxis(first, true);
+        self.rememberAxis(1 - first, changed[1 - first]);
+        for (self.tiles.items) |*tile| tile.reference = tile.projected;
     }
 
     pub fn center(self: *Layout, drag: Drag) void {
@@ -678,6 +766,21 @@ test "equal neighbors retain their shares after resizing an off-center split wit
     }
 }
 
+test "local equal split uses the actual position of a minimum width neighbor" {
+    const allocator = std.testing.allocator;
+    var layout = try Layout.init(allocator, .{ .cols = 100, .rows = 30 }, .{ 0, 0 });
+    defer layout.deinit(allocator);
+    try layout.split(allocator, 0, .right);
+    try std.testing.expect(layout.resize(0, .right, false, -30));
+    try layout.split(allocator, 1, .down);
+    try layout.split(allocator, 1, .right);
+    try layout.fit(.{ .cols = 48, .rows = 30 }, layout.gap);
+    try expectTiling(&layout);
+    try std.testing.expectEqual(12, layout.rect(0).width);
+    try std.testing.expectEqual(18, layout.rect(1).width);
+    try std.testing.expectEqual(18, layout.rect(3).width);
+}
+
 fn splitRows(allocator: std.mem.Allocator) !Layout {
     var layout = try Layout.init(allocator, .{ .cols = 100, .rows = 30 }, .{ 0, 0 });
     errdefer layout.deinit(allocator);
@@ -700,6 +803,51 @@ test "gap validation counts independent rows separately and preserves the layout
     try std.testing.expectEqual(436, layout.canvas().width);
     try std.testing.expectEqual(424, layout.rect(2).x);
     try std.testing.expectEqual(424, layout.rect(5).x);
+}
+
+test "gap changes must allow the saved layout to reopen after shrinking" {
+    var layout = try splitRows(std.testing.allocator);
+    defer layout.deinit(std.testing.allocator);
+    try std.testing.expect(layout.resize(0, .down, false, 3));
+    const small = Size{ .cols = 100, .rows = 10 };
+    const original = Size{ .cols = 100, .rows = 30 };
+    try layout.fit(small, layout.gap);
+    try std.testing.expectError(error.InvalidTerminalSize, layout.fit(small, .{ 160, 0 }));
+    try std.testing.expectEqual(0, layout.gap[0]);
+    try std.testing.expectEqual(5, layout.rect(1).y);
+    try layout.fit(original, layout.gap);
+    try std.testing.expectEqual(18, layout.rect(1).y);
+    try std.testing.expectEqual(15, layout.rect(3).y);
+    try layout.fit(small, .{ 154, 0 });
+    try layout.fit(original, layout.gap);
+    try expectTiling(&layout);
+    try std.testing.expectEqual(510, layout.canvas().width);
+}
+
+test "editing one compressed row preserves the proportions of the other row" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |mouse| {
+        var layout = try Layout.init(allocator, .{ .cols = 100, .rows = 30 }, .{ 0, 0 });
+        defer layout.deinit(allocator);
+        try layout.split(allocator, 0, .down);
+        try layout.split(allocator, 0, .right);
+        try layout.split(allocator, 1, .right);
+        try std.testing.expect(layout.resize(1, .right, false, 30));
+        try layout.fit(.{ .cols = 40, .rows = 30 }, layout.gap);
+        try std.testing.expectEqual(28, layout.rect(1).width);
+        if (mouse) {
+            const drag = layout.beginDrag(.{ 20, 7 }).?;
+            layout.dragTo(drag, .{ 24, 7 });
+            layout.rememberChanges();
+        } else {
+            try std.testing.expect(layout.resize(0, .right, false, 4));
+        }
+        try std.testing.expectEqual(24, layout.rect(0).width);
+        try layout.fit(.{ .cols = 100, .rows = 30 }, layout.gap);
+        try expectTiling(&layout);
+        try std.testing.expectEqual(60, layout.rect(0).width);
+        try std.testing.expectEqual(80, layout.rect(1).width);
+    }
 }
 
 test "resizing both axes can open an intersection at the minimum pane height" {
