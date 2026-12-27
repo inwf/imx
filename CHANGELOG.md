@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.23.0 (2026-12-27)
+
+### Changed
+
+- With `panes.mouse = true`, drag a straight edge or separator gap to resize panes. Drag any corner to move a pane. Release over the target's content or a corner to swap positions, or over a straight edge to place the pane on that side. Release over the original pane or a gap to cancel.
+- Hold **Alt** while dragging a four-way intersection. Drag horizontally to adjust both rows or vertically to adjust both columns.
+
+### Added
+
+- Double borders mark the original and target panes. The preview highlights the whole target for a swap or the corresponding half for a directional move. Arrows show where the pane will go. A `NO ROOM` warning appears when the split would leave too little space.
+- Customize the preview with `move_source_color`, `move_target_color`, `move_blocked_color`, and `move_preview_opacity` under `[panes]`. Run `imx reload` to apply changes. Opacity defaults to 25% and accepts integers from 0 to 100.
+
+### Performance
+
+- Pane borders follow the latest mouse position while long terminal histories reflow. In a 200×60 terminal with four Codex CLI sign-in screens and 2,000 lines of history per pane, median border update time for a one-column drag fell from 10.626 to 1.526 ms. With 8,192 queued mouse reports, it fell from 239.186 to 2.528 ms.
+
+### Fixed
+
+- Dragging a separator past its endpoint keeps resizing the original separator and preserves pane positions.
+- Resizing panes with long histories keeps sessions running when the system limits memory or cannot start additional worker threads.
+
 ## 0.22.0 (2026-12-26)
 
 ### Added
