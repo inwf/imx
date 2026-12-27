@@ -1,9 +1,11 @@
 import json
 import os
+import resource
 import shlex
 import sys
 import time
 
+import psutil
 import pytest
 
 from conftest import ROOT
@@ -312,6 +314,38 @@ def test_queued_drag_reports_preserve_release_and_keyboard_order(sessions):
     terminal.focused(0)
     terminal.wait(lambda: origin(terminal, 1) == (66, 0))
     terminal.command("stty size", "left-size", "28 64\n")
+
+
+@pytest.mark.parametrize("limit", [resource.RLIMIT_AS, resource.RLIMIT_DATA, resource.RLIMIT_NPROC],
+                         ids=["address-space", "data", "threads"])
+def test_drag_preserves_shells_with_limited_worker_resources(sessions, limit):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, "down")
+    for number in range(4):
+        terminal.focus(number)
+        terminal.child.sendline(
+            "original_pid=$$; printf '%04d history\\n' {1..500}; "
+            f"printf 'READY-%s\\n' {number}"
+        )
+        terminal.visible(f"READY-{number}")
+
+    # 仅限制工作区进程。按实际占用预留重排空间，兼容不同架构和构建模式。
+    workspace = psutil.Process(terminal.child.pid)
+    memory = workspace.memory_info()
+    soft = {
+        resource.RLIMIT_AS: memory.vms + 3 * 1024 * 1024,
+        resource.RLIMIT_DATA: memory.data + 3 * 1024 * 1024,
+        resource.RLIMIT_NPROC: 0,
+    }[limit]
+    _, hard = resource.prlimit(workspace.pid, limit)
+    resource.prlimit(workspace.pid, limit, (soft, hard))
+    for start, target in ((50, 52), (52, 50)):
+        drag(terminal, (start, 15), (target, 15))
+        terminal.wait(lambda: origin(terminal, 2) == (target, 15) and origin(terminal, 3) == (target, 0))
+        for number in range(4):
+            terminal.focus(number)
+            width = target - 2 if number < 2 else 98 - target
+            terminal.command('test "$original_pid" = "$$" && stty size', f"size-{number}", f"13 {width}\n")
 
 
 def test_drag_reflows_idle_panes_and_preserves_live_sizes_across_reads(sessions):

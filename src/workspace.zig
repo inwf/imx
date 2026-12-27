@@ -253,28 +253,37 @@ const Reflow = struct {
     const max_parallel = 4;
     const min_parallel_rows = 256;
 
-    thread: std.Thread,
-    result: anyerror!void,
+    result: vt.Terminal.ResizeError!void,
 
     fn run(self: *Reflow, pane: *Pane) void {
         self.result = pane.reflow();
     }
 
     fn batch(panes: []const *Pane) !void {
-        var jobs: [max_parallel - 1]Reflow = undefined;
-        var running: usize = 0;
-        errdefer for (jobs[0..running]) |*job| job.thread.join();
-        for (panes[1..]) |pane| {
-            const job = &jobs[running];
-            job.thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Reflow.run, .{ job, pane });
-            running += 1;
+        // Linux 对匿名映射同时检查地址空间和数据段上限。存在上限时逐个重排并释放闲置页面。
+        if ((try std.posix.getrlimit(.AS)).cur != std.posix.RLIM.INFINITY or
+            (try std.posix.getrlimit(.DATA)).cur != std.posix.RLIM.INFINITY)
+        {
+            for (panes) |pane| {
+                try pane.reflow();
+                terminal.releaseUnusedPages(pane.term.screens.get(.primary).?);
+            }
+            return;
         }
-        try panes[0].reflow();
-        while (running > 0) {
-            running -= 1;
-            jobs[running].thread.join();
-            try jobs[running].result;
-        }
+        if (panes.len == 1) return panes[0].reflow();
+        // 每批按可用资源安排并行度，无法分配工作线程的任务由当前线程直接执行。
+        var pool = std.Io.Threaded.init(panes[0].app.allocator, .{
+            .stack_size = 1024 * 1024,
+            .async_limit = .limited(max_parallel - 1),
+        });
+        defer pool.deinit();
+        const io = pool.io();
+        var group: std.Io.Group = .init;
+        var jobs: [max_parallel]Reflow = undefined;
+        for (panes[1..], 1..) |pane, i| group.async(io, Reflow.run, .{ &jobs[i], pane });
+        jobs[0].run(panes[0]);
+        try group.await(io);
+        for (jobs[0..panes.len]) |job| try job.result;
     }
 };
 
