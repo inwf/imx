@@ -304,7 +304,8 @@ const App = struct {
     mouse_enabled: bool,
     confirm_session_close: bool,
     mouse_mode: MouseMode = .none,
-    resize_drag: ?struct { capture: ?layout.Drag, pending: ?layout.Point = null } = null,
+    resize_drag: ?struct { capture: ?layout.Drag, pending: ?layout.Point = null, preview: ?layout.Drop = null } = null,
+    swap_label: [80]u8 = undefined,
     reflow_at: ?i64 = null,
     separator_click: ?struct { x: i32, y: i32, time: i64, repeated: bool } = null,
     selection_drag: ?struct { pane: ?*Pane } = null,
@@ -691,6 +692,8 @@ const App = struct {
         }
         if (self.confirmation) |confirmation| {
             try self.drawConfirmation(confirmation.pane);
+        } else if (self.movingPane()) |source| {
+            try self.drawMove(source, self.resize_drag.?.preview);
         } else if (self.status) |text| for (text[0..@min(text.len, self.size.cols)], 0..) |_, col| self.vx.screen.writeCell(@intCast(col), self.size.rows - 1, .{ .char = .{ .grapheme = text[col..][0..1] }, .style = .{ .fg = .{ .index = 0 }, .bg = .{ .index = 3 } } });
         self.frame_writer.clearRetainingCapacity();
         try self.vx.render(&self.frame_writer.writer);
@@ -698,6 +701,36 @@ const App = struct {
         self.dirty = false;
         self.repaint = false;
         self.next_frame = try sys.monotonicMilliseconds() + frame_ms;
+    }
+
+    fn movingPane(self: *App) ?*Pane {
+        const drag = self.resize_drag orelse return null;
+        const capture = drag.capture orelse return null;
+        return if (capture.kind == .corner) self.panes.items[capture.source.?] else null;
+    }
+
+    fn drawMove(self: *App, source: *Pane, preview: ?layout.Drop) !void {
+        const screen = &self.vx.screen;
+        const drop = preview orelse return render.drawMove(&source.render_cache, screen, source.rect, self.offset, .source, " SWAP   Drag to another pane ", " SWAP ");
+        const target = self.panes.items[drop.target];
+        const label = switch (drop.action) {
+            .swap => try std.fmt.bufPrint(&self.swap_label, " SWAP  {d} ↔ {d}   Esc cancel ", .{ source.number, target.number }),
+            .left => " MOVE LEFT ",
+            .right => " MOVE RIGHT ",
+            .above => " MOVE ABOVE ",
+            .below => " MOVE BELOW ",
+            .blocked => " NO ROOM ",
+        };
+        const compact = switch (drop.action) {
+            .swap => " SWAP ",
+            .left => " LEFT ",
+            .right => " RIGHT ",
+            .above => " ABOVE ",
+            .below => " BELOW ",
+            .blocked => " NO ROOM ",
+        };
+        try render.drawMove(&source.render_cache, screen, source.rect, self.offset, .source, label, compact);
+        try render.drawMove(&target.render_cache, screen, target.rect, self.offset, if (drop.action == .blocked) .blocked else .target, if (drop.action == .swap) " Release to swap " else label, compact);
     }
 
     fn drawConfirmation(self: *App, pane: *Pane) !void {
@@ -739,6 +772,7 @@ const App = struct {
     fn finishDisplay(self: *App) !void {
         defer @import("client.zig").resetDisplay() catch {};
         if (self.panes.items.len == 0) return;
+        self.cancelResize();
         self.cancelConfirmation(self.focused);
         self.output.bytes.clearRetainingCapacity();
         self.output.offset = 0;
@@ -801,6 +835,10 @@ const App = struct {
         if (result.event == null and result.action == null and result.bytes.len == 0) return;
         if (result.event) |event| {
             if (event == .mouse and self.mouse_enabled and self.confirmation == null and try self.continueResize(event.mouse)) return;
+            if (event == .key_press and event.key_press.matchExact(vaxis.Key.escape, .{}) and self.movingPane() != null) {
+                self.cancelResize();
+                return;
+            }
         }
         try self.flushResize();
         try self.finishReflow();
@@ -937,9 +975,13 @@ const App = struct {
     fn cancelResize(self: *App) void {
         self.separator_click = null;
         if (self.resize_drag) |*drag| {
-            if (drag.capture == null) return;
-            self.geometry.rememberChanges();
+            const capture = drag.capture orelse return;
+            if (capture.kind == .corner) {
+                self.dirty = true;
+                self.next_frame = 0;
+            } else self.geometry.rememberChanges();
             drag.capture = null;
+            drag.pending = null;
             self.updateOffset();
         }
     }
@@ -949,6 +991,14 @@ const App = struct {
         const position = drag.pending orelse return;
         drag.pending = null;
         const capture = drag.capture orelse return;
+        if (capture.kind == .corner) {
+            const preview = self.geometry.dropAt(capture.source.?, position);
+            if (std.meta.eql(drag.preview, preview)) return;
+            drag.preview = preview;
+            self.dirty = true;
+            self.next_frame = 0;
+            return;
+        }
         self.geometry.dragTo(capture, position);
         try self.applyLayout(true);
     }
@@ -1007,15 +1057,19 @@ const App = struct {
             self.resize_drag = null;
             self.cancelSelection();
             self.selection_drag = null;
-            if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y })) |capture| {
+            if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y }, mouse.mods.alt)) |capture| {
                 // 鼠标按下和松开使用同一视口，结束拖动后再滚动到新焦点。
-                if (capture.outer()) try self.setFocus(self.panes.items[capture.source.?]);
-                const now = try sys.monotonicMilliseconds();
-                const repeated = if (previous) |click|
-                    @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
-                else
-                    false;
-                if (!capture.outer()) self.separator_click = .{ .x = x, .y = y, .time = now, .repeated = repeated };
+                if (capture.kind == .separator) {
+                    const now = try sys.monotonicMilliseconds();
+                    const repeated = if (previous) |click|
+                        @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
+                    else
+                        false;
+                    self.separator_click = .{ .x = x, .y = y, .time = now, .repeated = repeated };
+                } else {
+                    try self.setFocus(self.panes.items[capture.source.?]);
+                    if (capture.kind == .corner) self.dirty = true;
+                }
                 self.mouse_pane = null;
                 self.resize_drag = .{ .capture = capture };
                 return;

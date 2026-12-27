@@ -100,6 +100,7 @@ pub const Cache = struct {
     title_len: usize = 0,
     selected: bool = false,
     zoomed: bool = false,
+    previewed: bool = false,
     border_color: vaxis.Color = .default,
 
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
@@ -143,6 +144,35 @@ pub fn drawTitle(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, title: []con
     for (title[0..@min(title.len, rect.width - 4)], 0..) |_, i| put(screen, @as(i32, rect.x) + 2 + @as(i32, @intCast(i)) - offset[0], @as(i32, rect.y) - offset[1], .{ .char = .{ .grapheme = title[i..][0..1] }, .style = style });
 }
 
+// 只在边框上绘制提示，保留程序内容和原有标题。标签只使用单列字符。
+pub fn drawMove(cache: *Cache, screen: *vaxis.Screen, rect: Rect, offset: [2]u16, role: enum { source, target, blocked }, label: []const u8, compact: []const u8) !void {
+    const accent: vaxis.Color = .{ .rgb = switch (role) {
+        .source => .{ 0x54, 0xe1, 0xce },
+        .target => .{ 0xff, 0xc8, 0x60 },
+        .blocked => .{ 0xff, 0x89, 0x87 },
+    } };
+    const badge: vaxis.Style = .{ .fg = .{ .rgb = .{ 0x10, 0x18, 0x27 } }, .bg = accent, .bold = true };
+    const title = cache.title[0..cache.title_len];
+    drawBorder(screen, rect, offset, true, true, accent, title);
+    drawTitle(screen, rect, offset, title, badge);
+    cache.previewed = true;
+    screen.cursor_vis = false;
+
+    const left = @min(screen.width, (rect.x + 1) -| offset[0]);
+    const right = @min(screen.width, (rect.x + rect.width - 1) -| offset[0]);
+    const available = right - left;
+    const text = if (try std.unicode.utf8CountCodepoints(label) <= available) label else compact;
+    const width = try std.unicode.utf8CountCodepoints(text);
+    if (width > available) return;
+    const bottom = @as(i32, rect.y) + rect.height - 1 - offset[1];
+    const y = if (bottom < screen.height) bottom else @as(i32, rect.y) - offset[1];
+    var x: i32 = @intCast(left + (available - width) / 2);
+    var chars = (try std.unicode.Utf8View.init(text)).iterator();
+    while (chars.nextCodepointSlice()) |char| : (x += 1) {
+        put(screen, x, y, .{ .char = .{ .grapheme = char }, .style = badge });
+    }
+}
+
 fn clearRow(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, y: usize) void {
     const sy = @as(i32, rect.y) + 1 + @as(i32, @intCast(y)) - offset[1];
     for (0..rect.width - 2) |x| put(screen, @as(i32, rect.x) + 1 + @as(i32, @intCast(x)) - offset[0], sy, .{});
@@ -176,7 +206,8 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
     const full = cleared or state.dirty == .full or cache.rows.items.len != state.row_data.len or cache.columns != state.cols or
         !std.meta.eql(cache.foreground, foreground) or !std.meta.eql(cache.background, background) or cache.reverse != reverse;
     if (full and !cleared) for (0..rect.height - 2) |y| clearRow(screen, rect, offset, y);
-    if (full or cache.selected != selected or cache.zoomed != zoomed or !std.meta.eql(cache.border_color, focused_border_color) or !std.mem.eql(u8, cache.title[0..cache.title_len], title)) {
+    if (full or cache.previewed or cache.selected != selected or cache.zoomed != zoomed or !std.meta.eql(cache.border_color, focused_border_color) or !std.mem.eql(u8, cache.title[0..cache.title_len], title)) {
+        cache.previewed = false;
         @memcpy(cache.title[0..title.len], title);
         cache.title_len = title.len;
         cache.selected = selected;

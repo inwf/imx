@@ -23,10 +23,11 @@ def origin(terminal, number):
     return None
 
 
-def drag(terminal, start, end, release=True):
-    terminal.child.send(f"\x1b[<0;{start[0]};{start[1]}M\x1b[<32;{end[0]};{end[1]}M")
+def drag(terminal, start, end, release=True, alt=False):
+    button = 8 if alt else 0
+    terminal.child.send(f"\x1b[<{button};{start[0]};{start[1]}M\x1b[<{button + 32};{end[0]};{end[1]}M")
     if release:
-        terminal.child.send(f"\x1b[<0;{end[0]};{end[1]}m")
+        terminal.child.send(f"\x1b[<{button};{end[0]};{end[1]}m")
 
 
 def make_grid(terminal, primary):
@@ -151,7 +152,7 @@ def test_local_edges_and_relocation_ignore_split_order(sessions, primary, gap):
     assert origin(terminal, 2) == (x + 12, y)
     destination = origin(terminal, upper_right)
     assert destination[0] > x + 12 and destination[1] == 0
-    drag(terminal, (1, 23), (94, 7))
+    drag(terminal, (1, 30), (94, 7))
     terminal.wait(lambda: origin(terminal, lower_left) == destination and origin(terminal, upper_right) == (0, 0))
     terminal.focused(lower_left)
     terminal.command("stty size", "relocated", f"{y - gap - 2} {98 - destination[0]}\n")
@@ -159,17 +160,24 @@ def test_local_edges_and_relocation_ignore_split_order(sessions, primary, gap):
 
 
 @pytest.mark.parametrize("primary", ["right", "down"])
-def test_drag_across_endpoint_swaps_live_and_can_reverse(sessions, primary):
+def test_drag_across_endpoint_only_resizes_the_original_separator(sessions, primary):
     terminal = PaneTerminal(sessions)
     upper_right, lower_left = make_grid(terminal, primary)
     terminal.focus(lower_left)
     drag(terminal, (50, 23), (75, 7), release=False)
-    terminal.wait(lambda: origin(terminal, lower_left) == (50, 0) and origin(terminal, upper_right) == (0, 15))
+    terminal.wait(lambda: origin(terminal, 2) == (75, 15))
+    assert origin(terminal, lower_left) == (0, 15)
+    assert origin(terminal, upper_right) == (50, 0)
     terminal.child.send("\x1b[<32;65;23M")
     terminal.wait(lambda: origin(terminal, 2) == (65, 15))
     assert origin(terminal, lower_left) == (0, 15)
     assert origin(terminal, upper_right) == (50, 0)
     terminal.child.send("\x1b[<0;75;7m")
+    terminal.wait(lambda: origin(terminal, 2) == (75, 15))
+    terminal.command("stty size", "resized", "13 73\n")
+    drag(terminal, (75, 23), (50, 23))
+    terminal.wait(lambda: origin(terminal, 2) == (50, 15))
+    drag(terminal, (50, 16), (75, 7))
     terminal.wait(lambda: origin(terminal, lower_left) == (50, 0) and origin(terminal, upper_right) == (0, 15))
     terminal.focused(lower_left)
     drag(terminal, (75, 15), (75, 20))
@@ -178,13 +186,105 @@ def test_drag_across_endpoint_swaps_live_and_can_reverse(sessions, primary):
     terminal.command("stty size", "top-right-size", "18 48\n")
 
 
+@pytest.mark.parametrize("corner", [(1, 16), (50, 16), (1, 30), (50, 30)])
+def test_corner_preview_tracks_target_and_swaps_on_release(sessions, corner):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, "down")
+    terminal.focus(1)
+    terminal.child.sendline("original_pid=$$; printf 'SOURCE-%s\\n' READY")
+    terminal.visible("SOURCE-READY")
+    terminal.focus(0)
+    drag(terminal, corner, (75, 7), release=False)
+    terminal.visible("SWAP  1 ↔ 3")
+    terminal.visible("Release to swap")
+    assert origin(terminal, 1) == (0, 15)
+    assert origin(terminal, 3) == (50, 0)
+    assert terminal.screen.buffer[15][0].data == "╔"
+    assert terminal.screen.buffer[15][0].fg == "54e1ce"
+    assert terminal.screen.buffer[0][50].data == "╔"
+    assert terminal.screen.buffer[0][50].fg == "ffc860"
+    assert terminal.screen.buffer[0][53].bg == "ffc860"
+    assert terminal.screen.cursor.hidden
+    terminal.child.send("\x1b[<32;75;22M")
+    terminal.visible("SWAP  1 ↔ 2")
+    assert terminal.screen.buffer[0][50].data == "┌"
+    assert terminal.screen.buffer[0][53].bg == "default"
+    terminal.child.send("\x1b[<0;75;7m")
+    terminal.wait(lambda: origin(terminal, 1) == (50, 0) and origin(terminal, 3) == (0, 15))
+    terminal.focused(1)
+    terminal.command('test "$original_pid" = "$$" && stty size', "swap-size", "13 48\n")
+    assert "SWAP" not in "".join(terminal.screen.display)
+    assert "Release to swap" not in "".join(terminal.screen.display)
+    assert any("SOURCE-READY" in row[51:] for row in terminal.screen.display[:15])
+
+
+@pytest.mark.parametrize("cancel", ["escape", "escape-release", "return", "gap", "focus", "resize"])
+def test_cancel_corner_drag_keeps_layout_and_clears_preview(sessions, cancel):
+    config = sessions.home / ".config/imx/config.toml"
+    config.write_text("[panes]\nmouse = true\nhorizontal_gap = 4\n")
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    drag(terminal, (53, 30), (24, 8), release=False)
+    terminal.visible("SWAP  1 ↔ 0")
+    end = (24, 8)
+    if cancel == "escape":
+        terminal.child.send("\x1b")
+        terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌")
+    elif cancel == "escape-release":
+        terminal.child.send("\x1b\x1b[<0;24;8m")
+    elif cancel == "focus":
+        terminal.focus(0)
+    elif cancel == "resize":
+        terminal.screen.resize(lines=32, columns=100)
+        terminal.child.setwinsize(32, 100)
+        terminal.wait(lambda: terminal.screen.buffer[31][0].data == "└")
+    else:
+        end = (75, 8) if cancel == "return" else (50, 8)
+        terminal.child.send(f"\x1b[<32;{end[0]};{end[1]}M")
+        terminal.visible("Drag to another pane")
+        assert terminal.screen.buffer[0][0].data == "┌"
+    if cancel != "escape-release":
+        terminal.child.send(f"\x1b[<0;{end[0]};{end[1]}m")
+    terminal.command("stty size", "after-cancel", "30 46\n" if cancel == "resize" else "28 46\n")
+    assert origin(terminal, 0) == (0, 0)
+    assert origin(terminal, 1) == (52, 0)
+    assert "SWAP" not in "".join(terminal.screen.display)
+    assert not terminal.screen.cursor.hidden
+
+
+@pytest.mark.parametrize("start", [(25, 1), (1, 8), (75, 30), (100, 22)])
+def test_outer_edge_drag_cannot_swap_panes(sessions, start):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, "down")
+    end = (75, 22) if start[0] <= 50 else (25, 8)
+    drag(terminal, start, end)
+    terminal.command("stty size", "outer-size", "13 48\n")
+    assert origin(terminal, 0) == (0, 0)
+    assert origin(terminal, 2) == (50, 15)
+
+
+def test_corner_drop_on_another_corner_exchanges_panes(sessions):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    drag(terminal, (50, 8), (70, 8))
+    terminal.wait(lambda: origin(terminal, 1) == (70, 0))
+    drag(terminal, (71, 1), (70, 30), release=False)
+    terminal.visible("SWAP  1 ↔ 0")
+    terminal.command("stty size", "preview-size", "28 28\n")
+    terminal.child.send("\x1b[<0;70;30m")
+    terminal.wait(lambda: origin(terminal, 1) == (0, 0) and origin(terminal, 0) == (70, 0))
+    terminal.command("stty size", "swapped-size", "28 68\n")
+
+
 @pytest.mark.parametrize("primary", ["right", "down"])
 def test_crossing_follows_drag_direction_and_double_click_is_local(sessions, primary):
     terminal = PaneTerminal(sessions)
     upper_right, lower_left = make_grid(terminal, primary)
-    drag(terminal, (51, 16), (52, 21))
+    drag(terminal, (51, 16), (52, 21), alt=True)
     terminal.wait(lambda: origin(terminal, lower_left) == (0, 20) and origin(terminal, 2) == (50, 20))
-    drag(terminal, (50, 20), (60, 21))
+    drag(terminal, (50, 20), (60, 21), alt=True)
     terminal.wait(lambda: origin(terminal, upper_right) == (60, 0) and origin(terminal, 2) == (60, 20))
     terminal.click(60, 25)
     terminal.click(60, 25)
@@ -192,18 +292,21 @@ def test_crossing_follows_drag_direction_and_double_click_is_local(sessions, pri
     assert origin(terminal, upper_right) == (60, 0)
 
 
-@pytest.mark.parametrize("drop,expected", [
-    ((25, 1), {0: (0, 15), 1: (0, 0)}),
-    ((25, 30), {0: (0, 0), 1: (0, 15)}),
-    ((1, 15), {0: (50, 0), 1: (0, 0)}),
-    ((50, 15), {0: (0, 0), 1: (50, 0)}),
+@pytest.mark.parametrize("drop,side,expected", [
+    ((25, 1), "ABOVE", {0: (0, 15), 1: (0, 0)}),
+    ((25, 30), "BELOW", {0: (0, 0), 1: (0, 15)}),
+    ((1, 15), "LEFT", {0: (50, 0), 1: (0, 0)}),
+    ((50, 15), "RIGHT", {0: (0, 0), 1: (50, 0)}),
 ])
-def test_move_outer_border_to_split_target(sessions, drop, expected):
+def test_move_corner_to_split_target(sessions, drop, side, expected):
     terminal = PaneTerminal(sessions)
     terminal.split()
     terminal.visible("1: shell")
     terminal.child.sendline("original_pid=$$")
-    drag(terminal, (100, 9), drop)
+    drag(terminal, (100, 1), drop, release=False)
+    terminal.visible(f"MOVE {side}")
+    assert origin(terminal, 1) == (50, 0)
+    terminal.child.send(f"\x1b[<0;{drop[0]};{drop[1]}m")
     terminal.wait(lambda: {n: origin(terminal, n) for n in expected} == expected)
     terminal.focused(1)
     size = "13 98\n" if drop[1] in (1, 30) else "28 48\n"
@@ -211,6 +314,25 @@ def test_move_outer_border_to_split_target(sessions, drop, expected):
     terminal.child.send("\x1bw")
     terminal.wait(lambda: origin(terminal, 1) is None and origin(terminal, 0) == (0, 0))
     terminal.command("stty size", "remaining-size", "28 98\n")
+
+
+def test_corner_preview_at_minimum_size_rejects_impossible_split(sessions):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.screen.resize(lines=5, columns=24)
+    terminal.child.setwinsize(5, 24)
+    terminal.wait(lambda: origin(terminal, 1) == (12, 0))
+    drag(terminal, (13, 1), (6, 1), release=False)
+    terminal.visible("NO ROOM")
+    assert terminal.screen.buffer[0][0].fg == "ff8987"
+    terminal.child.send("\x1b[<0;6;1m")
+    terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌")
+    assert origin(terminal, 1) == (12, 0)
+    drag(terminal, (13, 1), (6, 3), release=False)
+    terminal.wait(lambda: terminal.screen.display[4].count("SWAP") == 2)
+    terminal.child.send("\x1b[<0;6;3m")
+    terminal.wait(lambda: origin(terminal, 1) == (0, 0) and origin(terminal, 0) == (12, 0))
 
 
 @pytest.mark.parametrize("direction", ["right", "down"])
@@ -279,7 +401,7 @@ def test_drag_nested_separator_and_intersection(sessions):
     terminal.split("down")
     terminal.visible("3: shell")
 
-    drag(terminal, (50, 15), (65, 20))
+    drag(terminal, (50, 15), (65, 20), alt=True)
     terminal.wait(lambda: origin(terminal, 2) == (65, 15))
     assert origin(terminal, 3) == (0, 15)
     drag(terminal, (80, 16), (80, 21))
@@ -340,7 +462,7 @@ def test_drag_preserves_shells_with_limited_worker_resources(sessions, limit):
     _, hard = resource.prlimit(workspace.pid, limit)
     resource.prlimit(workspace.pid, limit, (soft, hard))
     for start, target in ((50, 52), (52, 50)):
-        drag(terminal, (start, 15), (target, 15))
+        drag(terminal, (start, 15), (target, 15), alt=True)
         terminal.wait(lambda: origin(terminal, 2) == (target, 15) and origin(terminal, 3) == (target, 0))
         for number in range(4):
             terminal.focus(number)
@@ -363,7 +485,7 @@ def test_drag_reflows_idle_panes_and_preserves_live_sizes_across_reads(sessions)
         for number in range(4):
             path = (sessions.path / f"tty-{number}").read_text().strip()
             terminals.append(os.open(path, os.O_RDONLY | os.O_NOCTTY))
-        terminal.child.send("\x1b[<0;50;15M")
+        terminal.child.send("\x1b[<8;50;15M")
         for target in (65, 35, 50):
             terminal.child.send("\x1b[<32;51;15M\x1b[<32;52;15M" * 512 + f"\x1b[<32;{target};15M")
             terminal.wait(lambda: origin(terminal, 2) == (target, 15) and origin(terminal, 3) == (target, 0))
@@ -393,7 +515,7 @@ def test_drag_updates_four_panes_with_continuous_synchronized_output(sessions):
             "printf '\\033[?2026l'; sleep 0.05; done"
         )
         terminal.visible(f"PTY-{number} 13 48")
-    terminal.child.send("\x1b[<0;50;15M")
+    terminal.child.send("\x1b[<8;50;15M")
     for target, released in ((61, False), (39, False), (52, True)):
         terminal.child.send(f"\x1b[<0;{target};15m" if released else f"\x1b[<32;{target};15M")
         for number in range(4):

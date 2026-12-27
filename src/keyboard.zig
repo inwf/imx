@@ -190,6 +190,8 @@ pub const Input = struct {
 
     pub fn nextEvent(self: *Input, input: *[]const u8, now: i64) !Result {
         std.debug.assert(self.report_events and input.len > 0);
+        // 后续鼠标报告已经开始，先交付单独的 Esc，下一次调用再处理这条报告。
+        if (!self.pasting and self.pending_len == 1 and self.pending[0] == 0x1b and input.*[0] == 0x1b) return self.expire();
         // 完整的鼠标报告只需交给 Vaxis 一次。跨读取边界的报告沿用已有的输入缓冲。
         if (self.pending_len == 0 and !self.pasting and std.mem.startsWith(u8, input.*, "\x1b[<")) {
             const decoded = try self.decoder.parser.parse(input.*, null);

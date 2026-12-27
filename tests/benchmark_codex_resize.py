@@ -20,13 +20,13 @@ def distribution(values):
             "samples_ms": values}
 
 
-def drag_payload(current, target, reports, y):
+def drag_payload(current, target, reports, y, button):
     positions = []
     for i in range(reports - 1):
         offset = 15 - abs(15 - (i + 1) % 30)
         positions.append(current + offset if target > current else current - offset)
     positions.append(target)
-    return "".join(f"\x1b[<32;{x};{y}M" for x in positions).encode()
+    return "".join(f"\x1b[<{button + 32};{x};{y}M" for x in positions).encode()
 
 
 def pane_widths(target, panes):
@@ -76,10 +76,12 @@ def measure(samples, history, panes, plain, reports):
         screen = child.screen
         y = 30 if panes == 4 else 8
         end = 101 if reports == 1 else 116
-        moves = [(target, drag_payload(current, target, reports, y), pane_widths(target, panes))
+        # 四窗格交点按住 Alt 拖动，让上下两排同时调整宽度。
+        button = 8 if panes == 4 else 0
+        moves = [(target, drag_payload(current, target, reports, y, button), pane_widths(target, panes))
                  for current, target in ((100, end), (end, 100))]
         os.set_blocking(fd, False)
-        os.write(fd, f"\x1b[<0;100;{y}M".encode())
+        os.write(fd, f"\x1b[<{button};100;{y}M".encode())
         times = []
         sizes = []
         # 连续拖动和单次移动分开测量，轮询 PTY 尺寸的时间不会计入画面延迟。
@@ -117,7 +119,7 @@ def measure(samples, history, panes, plain, reports):
                     break
             if not isolated:
                 times.append((received - start) / 1_000_000)
-        os.write(fd, f"\x1b[<0;99;{y}m".encode())
+        os.write(fd, f"\x1b[<{button};99;{y}m".encode())
         sessions.wait(lambda: [os.get_terminal_size(tty).columns for tty in terminals] == pane_widths(99, panes))
         return {"border": distribution(times), "pty": distribution(sizes)}
     finally:
