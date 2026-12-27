@@ -30,9 +30,13 @@ pub fn trim(term: *vt.Terminal) !void {
             _ = try screen.pages.compact(node);
         }
         screen.cursorReload();
-        const pool = &screen.pages.pool.pages;
-        while (pool.free.pop()) |page| pool.release(page);
+        releaseUnusedPages(screen);
     }
+}
+
+pub fn releaseUnusedPages(screen: *vt.Screen) void {
+    const pool = &screen.pages.pool.pages;
+    while (pool.free.pop()) |page| pool.release(page);
 }
 
 pub fn history(allocator: std.mem.Allocator, term: *vt.Terminal) ![]u8 {

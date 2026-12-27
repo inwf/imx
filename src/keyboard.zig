@@ -188,6 +188,24 @@ pub const Input = struct {
 
     pub const Result = struct { bytes: []const u8, action: ?Action, event: ?vaxis.Event = null, shortcut: []const u8 = "" };
 
+    pub fn nextEvent(self: *Input, input: *[]const u8, now: i64) !Result {
+        std.debug.assert(self.report_events and input.len > 0);
+        // 完整的鼠标报告只需交给 Vaxis 一次。跨读取边界的报告沿用已有的输入缓冲。
+        if (self.pending_len == 0 and !self.pasting and std.mem.startsWith(u8, input.*, "\x1b[<")) {
+            const decoded = try self.decoder.parser.parse(input.*, null);
+            if (decoded.event) |event| {
+                if (event == .mouse) {
+                    const bytes = input.*[0..decoded.n];
+                    input.* = input.*[decoded.n..];
+                    return .{ .bytes = bytes, .event = event, .action = null };
+                }
+            }
+        }
+        const byte = input.*[0..1];
+        input.* = input.*[1..];
+        return self.feed(byte, now);
+    }
+
     pub fn feed(self: *Input, bytes: []const u8, now: i64) !Result {
         std.debug.assert(bytes.len <= read_size);
         self.output_len = 0;
@@ -277,4 +295,53 @@ test "keyboard encodings produce consistent shortcut events" {
     const released = try decoder.decode("\x1b[92;3:3u");
     try std.testing.expect(released.event.? == .key_release);
     try std.testing.expectEqual(null, (Bindings{}).action(released.event.?, "\x1b[92;3:3u"));
+}
+
+test "workspace mouse reports survive every read boundary before release and a shortcut" {
+    const drag = "\x1b[<32;102;8M";
+    const release = "\x1b[<0;102;8m";
+    const bytes = drag ++ release ++ "\x1bd";
+    for (0..drag.len + 1) |split| {
+        var keys: Input = .{ .workspace = true, .report_events = true };
+        var count: usize = 0;
+        for ([_][]const u8{ bytes[0..split], bytes[split..] }) |part| {
+            var remaining = part;
+            while (remaining.len > 0) {
+                const result = try keys.nextEvent(&remaining, 0);
+                const event = result.event orelse {
+                    try std.testing.expectEqual(0, result.bytes.len);
+                    continue;
+                };
+                switch (count) {
+                    0, 1 => {
+                        try std.testing.expect(event == .mouse);
+                        try std.testing.expect(if (count == 0) event.mouse.type == .drag else event.mouse.type == .release);
+                        try std.testing.expectEqual(101, event.mouse.col);
+                        try std.testing.expectEqualStrings(if (count == 0) drag else release, result.bytes);
+                    },
+                    2 => try std.testing.expectEqual(Action.split_right, result.action.?),
+                    else => return error.UnexpectedEvent,
+                }
+                count += 1;
+            }
+        }
+        try std.testing.expectEqual(3, count);
+        try std.testing.expectEqual(null, keys.deadline);
+    }
+}
+
+test "workspace preserves mouse escape sequences inside a bracketed paste" {
+    var keys: Input = .{ .workspace = true, .report_events = true };
+    const drag = "\x1b[<32;102;8M";
+    var remaining: []const u8 = "\x1b[200~" ++ drag ++ "\x1b[201~";
+    var pasted: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer pasted.deinit();
+    while (remaining.len > 0) {
+        const result = try keys.nextEvent(&remaining, 0);
+        if (result.event) |event| {
+            try std.testing.expect(event == .paste_start or event == .paste_end);
+        } else try pasted.writer.writeAll(result.bytes);
+    }
+    try std.testing.expectEqualStrings(drag, pasted.written());
+    try std.testing.expect(!keys.pasting);
 }

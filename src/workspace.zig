@@ -68,6 +68,7 @@ const Pane = struct {
     state: render.State = .{},
     render_cache: render.Cache = .{},
     render_pending: bool = true,
+    reflow_pending: bool = false,
     awaiting_input_output: bool = false,
     selection: selection.State = .{},
     hold_until: ?i64 = null,
@@ -79,6 +80,13 @@ const Pane = struct {
     directory_request: ?DirectoryRequest = null,
     directory_source: ?usize = null,
     starting: ?struct { fd: c_int, deadline: i64 } = null,
+
+    fn reflow(self: *Pane) !void {
+        if (!self.reflow_pending) return;
+        try self.stream.handler.resize(.{ .cols = self.rect.width - 2, .rows = self.rect.height - 2 });
+        self.reflow_pending = false;
+        self.render_pending = true;
+    }
 
     fn deinit(self: *Pane) void {
         const allocator = self.app.allocator;
@@ -240,7 +248,48 @@ const Pane = struct {
     }
 };
 
+// 长历史的宽度变化需要逐行重排。各个终端独立处理，全部完成后再读取程序输出。
+const Reflow = struct {
+    const max_parallel = 4;
+    const min_parallel_rows = 256;
+
+    result: vt.Terminal.ResizeError!void,
+
+    fn run(self: *Reflow, pane: *Pane) void {
+        self.result = pane.reflow();
+    }
+
+    fn batch(panes: []const *Pane) !void {
+        // Linux 对匿名映射同时检查地址空间和数据段上限。存在上限时逐个重排并释放闲置页面。
+        if ((try std.posix.getrlimit(.AS)).cur != std.posix.RLIM.INFINITY or
+            (try std.posix.getrlimit(.DATA)).cur != std.posix.RLIM.INFINITY)
+        {
+            for (panes) |pane| {
+                try pane.reflow();
+                terminal.releaseUnusedPages(pane.term.screens.get(.primary).?);
+            }
+            return;
+        }
+        if (panes.len == 1) return panes[0].reflow();
+        // 每批按可用资源安排并行度，无法分配工作线程的任务由当前线程直接执行。
+        var pool = std.Io.Threaded.init(panes[0].app.allocator, .{
+            .stack_size = 1024 * 1024,
+            .async_limit = .limited(max_parallel - 1),
+        });
+        defer pool.deinit();
+        const io = pool.io();
+        var group: std.Io.Group = .init;
+        var jobs: [max_parallel]Reflow = undefined;
+        for (panes[1..], 1..) |pane, i| group.async(io, Reflow.run, .{ &jobs[i], pane });
+        jobs[0].run(panes[0]);
+        try group.await(io);
+        for (jobs[0..panes.len]) |job| try job.result;
+    }
+};
+
 const App = struct {
+    const frame_ms = 16;
+
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
@@ -256,6 +305,7 @@ const App = struct {
     confirm_session_close: bool,
     mouse_mode: MouseMode = .none,
     resize_drag: ?struct { capture: ?layout.Drag, pending: ?layout.Point = null } = null,
+    reflow_at: ?i64 = null,
     separator_click: ?struct { x: i32, y: i32, time: i64, repeated: bool } = null,
     selection_drag: ?struct { pane: ?*Pane } = null,
     zoomed: bool = false,
@@ -365,23 +415,61 @@ const App = struct {
     }
 
     fn arrange(self: *App) !void {
-        for (self.panes.items, 0..) |pane, i| pane.rect = self.geometry.rect(i);
-        if (self.zoomed) {
-            self.focused.rect = .{ .width = @max(self.size.cols, layout.minimum[0]), .height = @max(self.size.rows, layout.minimum[1]) };
-        }
-        self.updateOffset();
-        for (self.panes.items) |pane| {
+        try self.applyLayout(false);
+    }
+
+    fn applyLayout(self: *App, dragging: bool) !void {
+        var changed = false;
+        var pending = false;
+        for (self.panes.items, 0..) |pane, i| {
+            const old = pane.rect;
+            pane.rect = if (self.zoomed and pane == self.focused)
+                .{ .width = @max(self.size.cols, layout.minimum[0]), .height = @max(self.size.rows, layout.minimum[1]) }
+            else
+                self.geometry.rect(i);
             if (!self.visible(pane)) continue;
+            if (!std.meta.eql(old, pane.rect)) changed = true;
             const size: sys.Size = .{ .cols = pane.rect.width - 2, .rows = pane.rect.height - 2 };
-            if (pane.term.cols != size.cols or pane.term.rows != size.rows) {
-                if (pane.fd >= 0) try size.set(pane.fd);
-                try pane.stream.handler.resize(.{ .cols = size.cols, .rows = size.rows });
-                pane.render_pending = true;
+            const reflow = pane.term.cols != size.cols or pane.term.rows != size.rows;
+            const resized = if (pane.reflow_pending) old.width != pane.rect.width or old.height != pane.rect.height else reflow;
+            if (resized and pane.fd >= 0) try size.set(pane.fd);
+            // 拖动时立即通知程序。新输出到达前，连续的尺寸变化只需重排一次历史。
+            pane.reflow_pending = reflow;
+            if (pane.fd < 0) try pane.reflow();
+            pending = pending or pane.reflow_pending;
+        }
+        if (dragging and !changed) return;
+        self.reflow_at = if (pending) self.reflow_at orelse try sys.monotonicMilliseconds() + frame_ms else null;
+        if (!dragging) try self.finishReflow();
+        self.updateOffset();
+        self.dirty = true;
+        if (!dragging) self.repaint = true;
+        self.next_frame = 0;
+    }
+
+    fn finishReflow(self: *App) !void {
+        if (self.reflow_at == null) return;
+        var batch: [Reflow.max_parallel]*Pane = undefined;
+        var count: usize = 0;
+        for (self.panes.items) |pane| {
+            if (!pane.reflow_pending) continue;
+            // 短历史和高度变化的处理成本较低。结束同步输出会通知工作区，必须在事件线程处理。
+            if (pane.term.cols == pane.rect.width - 2 or pane.term.modes.get(.synchronized_output) or
+                pane.term.screens.get(.primary).?.pages.total_rows < Reflow.min_parallel_rows)
+            {
+                try pane.reflow();
+                continue;
+            }
+            batch[count] = pane;
+            count += 1;
+            if (count == batch.len) {
+                try Reflow.batch(&batch);
+                count = 0;
             }
         }
+        if (count > 0) try Reflow.batch(batch[0..count]);
+        self.reflow_at = null;
         self.dirty = true;
-        self.repaint = true;
-        self.next_frame = 0;
     }
 
     fn updateOffset(self: *App) void {
@@ -584,7 +672,13 @@ const App = struct {
             try self.output.append(self.allocator, try std.fmt.bufPrint(&buffer, "\x1b[={d}u", .{flags}));
             self.keyboard_flags = flags;
         }
-        if (self.repaint) self.vx.screen.clear();
+        if (self.repaint) {
+            self.vx.screen.clear();
+        } else {
+            for (self.panes.items) |pane| {
+                if (self.visible(pane)) pane.render_cache.clearMoved(&self.vx.screen, pane.rect, self.offset);
+            }
+        }
         for (self.panes.items) |pane| {
             if (!self.visible(pane)) continue;
             var title_buffer: [128]u8 = undefined;
@@ -603,7 +697,7 @@ const App = struct {
         try self.output.append(self.allocator, self.frame_writer.written());
         self.dirty = false;
         self.repaint = false;
-        self.next_frame = try sys.monotonicMilliseconds() + 16;
+        self.next_frame = try sys.monotonicMilliseconds() + frame_ms;
     }
 
     fn drawConfirmation(self: *App, pane: *Pane) !void {
@@ -679,12 +773,37 @@ const App = struct {
         try self.output.append(self.allocator, writer.written());
     }
 
+    fn readInput(self: *App, now: i64) !bool {
+        var bytes: [keyboard.Input.read_size]u8 = undefined;
+        // 合并积压的拖动坐标。限制单轮读取量和耗时，让持续输出的程序也能及时刷新。
+        const max_reads = 128 * 1024 / keyboard.Input.read_size;
+        const deadline = now + frame_ms / 4;
+        for (0..max_reads) |_| {
+            const n = try sys.readPty(0, &bytes) orelse break;
+            if (n == 0) return false;
+            if (self.status) |text| {
+                self.allocator.free(text);
+                self.status = null;
+                self.repaint = true;
+                self.dirty = true;
+            }
+            var remaining: []const u8 = bytes[0..n];
+            while (remaining.len > 0) try self.input(try self.keys.nextEvent(&remaining, now));
+            const drag = self.resize_drag orelse break;
+            if (drag.pending == null or self.focused.input.pending().len >= protocol.max_queue - 32768 or
+                try sys.monotonicMilliseconds() >= deadline) break;
+        }
+        try self.flushResize();
+        return true;
+    }
+
     fn input(self: *App, result: keyboard.Input.Result) !void {
         if (result.event == null and result.action == null and result.bytes.len == 0) return;
-        const continues_resize = if (result.event) |event| event == .mouse and
-            ((event.mouse.type == .drag and event.mouse.button == .left) or
-                (event.mouse.type == .release and (event.mouse.button == .left or event.mouse.button == .none))) else false;
-        if (!continues_resize) try self.flushResize();
+        if (result.event) |event| {
+            if (event == .mouse and self.mouse_enabled and self.confirmation == null and try self.continueResize(event.mouse)) return;
+        }
+        try self.flushResize();
+        try self.finishReflow();
         const pane = self.focused;
         const queued = pane.input.pending().len;
         defer if (pane.input.pending().len > queued) {
@@ -831,7 +950,32 @@ const App = struct {
         drag.pending = null;
         const capture = drag.capture orelse return;
         self.geometry.dragTo(capture, position);
+        try self.applyLayout(true);
+    }
+
+    fn continueResize(self: *App, mouse: vaxis.Mouse) !bool {
+        const drag = if (self.resize_drag) |*value| value else return false;
+        const released = mouse.type == .release and (mouse.button == .left or mouse.button == .none);
+        if (!released and (mouse.type != .drag or mouse.button != .left)) return false;
+        const x: i32 = @as(i32, mouse.col) + self.offset[0];
+        const y: i32 = @as(i32, mouse.row) + self.offset[1];
+        if (self.separator_click) |click| {
+            if (x != click.x or y != click.y) self.separator_click = null;
+        }
+        if (!released) {
+            if (drag.capture != null) drag.pending = .{ x, y };
+            return true;
+        }
+        if (drag.capture) |capture| {
+            if (self.separator_click != null and self.separator_click.?.repeated) {
+                self.geometry.center(capture);
+                self.separator_click = null;
+            } else self.geometry.dragTo(capture, .{ x, y });
+            self.geometry.rememberChanges();
+        }
+        self.resize_drag = null;
         try self.arrange();
+        return true;
     }
 
     fn cancelSelection(self: *App) void {
@@ -877,30 +1021,7 @@ const App = struct {
                 return;
             };
         }
-        if (self.resize_drag) |drag| {
-            const released = mouse.type == .release and (mouse.button == .left or mouse.button == .none);
-            if ((mouse.type == .drag and mouse.button == .left) or released) {
-                if (self.separator_click) |click| {
-                    if (x != click.x or y != click.y) self.separator_click = null;
-                }
-                if (drag.capture) |capture| {
-                    if (released and self.separator_click != null and self.separator_click.?.repeated) {
-                        self.geometry.center(capture);
-                        self.separator_click = null;
-                    } else if (released) {
-                        self.geometry.dragTo(capture, .{ x, y });
-                    } else {
-                        self.resize_drag.?.pending = .{ x, y };
-                    }
-                    if (released) self.geometry.rememberChanges();
-                }
-                if (released) {
-                    self.resize_drag = null;
-                    try self.arrange();
-                }
-            }
-            return;
-        }
+        if (self.resize_drag != null) return;
         if (self.selection_drag) |drag| {
             const released = mouse.type == .release and (mouse.button == .left or mouse.button == .none);
             if (drag.pane) |pane| {
@@ -1162,7 +1283,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         }
         try app.closeRequested();
         if (app.panes.items.len == 0) break;
-        if (app.dirty and app.output.pending().len == 0 and before_poll >= app.next_frame) try app.draw();
+        if (app.reflow_at) |until| {
+            if (before_poll >= until) try app.finishReflow();
+        }
+        if (app.dirty and app.output.pending().len == 0 and before_poll >= app.next_frame) {
+            try app.draw();
+            try app.output.flush(1, false);
+        }
         fds.clearRetainingCapacity();
         try fds.appendSlice(allocator, &.{ .{ .fd = signals, .events = c.POLLIN, .revents = 0 }, .{ .fd = 0, .events = if (app.focused.input.pending().len < protocol.max_queue - 32768) c.POLLIN else 0, .revents = 0 }, .{ .fd = 1, .events = if (app.output.pending().len > 0) c.POLLOUT else 0, .revents = 0 } });
         for (app.panes.items) |pane| try fds.appendSlice(allocator, &.{
@@ -1180,6 +1307,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         });
         const now = try sys.monotonicMilliseconds();
         var deadline = app.keys.deadline;
+        if (app.reflow_at) |until| deadline = @min(deadline orelse until, until);
         if (reload_listener.request) |request| deadline = @min(deadline orelse request.deadline, request.deadline);
         if (app.dirty and app.output.pending().len == 0) deadline = @min(deadline orelse app.next_frame, app.next_frame);
         for (app.panes.items) |pane| {
@@ -1325,6 +1453,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
             if (events[0].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
                 var buffer: [16384]u8 = undefined;
                 if (try sys.readPty(pane.fd, &buffer)) |n| {
+                    // 初始会话退出时，新启动的 shell 也要继承当前窗格尺寸。
+                    if (pane.reflow_pending) try app.finishReflow();
                     if (n == 0) {
                         var status: c_int = pane.exit_status orelse 0;
                         app.cancelConfirmation(pane);
@@ -1383,19 +1513,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                 }
             }
         }
-        if (!removed and fds.items[1].revents & (c.POLLIN | c.POLLHUP) != 0) {
-            var bytes: [keyboard.Input.read_size]u8 = undefined;
-            if (try sys.readPty(0, &bytes)) |n| {
-                if (n == 0) return;
-                if (app.status) |text| {
-                    allocator.free(text);
-                    app.status = null;
-                    app.repaint = true;
-                    app.dirty = true;
-                }
-                for (bytes[0..n]) |byte| try app.input(try app.keys.feed(&.{byte}, after_poll));
-                try app.flushResize();
-            }
+        // 重排历史期间可能已有新的鼠标坐标到达，绘制前再检查一次非阻塞输入。
+        const input = fds.items[1];
+        if (!removed and (input.revents & (c.POLLIN | c.POLLHUP) != 0 or
+            (app.resize_drag != null and input.events & c.POLLIN != 0)))
+        {
+            if (!try app.readInput(try sys.monotonicMilliseconds())) return;
         }
     }
 }

@@ -1,8 +1,11 @@
 import json
+import os
+import resource
 import shlex
 import sys
 import time
 
+import psutil
 import pytest
 
 from conftest import ROOT
@@ -311,6 +314,93 @@ def test_queued_drag_reports_preserve_release_and_keyboard_order(sessions):
     terminal.focused(0)
     terminal.wait(lambda: origin(terminal, 1) == (66, 0))
     terminal.command("stty size", "left-size", "28 64\n")
+
+
+@pytest.mark.parametrize("limit", [resource.RLIMIT_AS, resource.RLIMIT_DATA, resource.RLIMIT_NPROC],
+                         ids=["address-space", "data", "threads"])
+def test_drag_preserves_shells_with_limited_worker_resources(sessions, limit):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, "down")
+    for number in range(4):
+        terminal.focus(number)
+        terminal.child.sendline(
+            "original_pid=$$; printf '%04d history\\n' {1..500}; "
+            f"printf 'READY-%s\\n' {number}"
+        )
+        terminal.visible(f"READY-{number}")
+
+    # 仅限制工作区进程。按实际占用预留重排空间，兼容不同架构和构建模式。
+    workspace = psutil.Process(terminal.child.pid)
+    memory = workspace.memory_info()
+    soft = {
+        resource.RLIMIT_AS: memory.vms + 3 * 1024 * 1024,
+        resource.RLIMIT_DATA: memory.data + 3 * 1024 * 1024,
+        resource.RLIMIT_NPROC: 0,
+    }[limit]
+    _, hard = resource.prlimit(workspace.pid, limit)
+    resource.prlimit(workspace.pid, limit, (soft, hard))
+    for start, target in ((50, 52), (52, 50)):
+        drag(terminal, (start, 15), (target, 15))
+        terminal.wait(lambda: origin(terminal, 2) == (target, 15) and origin(terminal, 3) == (target, 0))
+        for number in range(4):
+            terminal.focus(number)
+            width = target - 2 if number < 2 else 98 - target
+            terminal.command('test "$original_pid" = "$$" && stty size', f"size-{number}", f"13 {width}\n")
+
+
+def test_drag_reflows_idle_panes_and_preserves_live_sizes_across_reads(sessions):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, "down")
+    for number in range(4):
+        terminal.focus(number)
+        terminal.child.sendline(
+            f"tty > tty-{number}; printf '%04d long line of history\\n' {{1..800}}; "
+            f"printf '\\033[2J\\033[H%032d%sEND-{number}' 0 中; exec sleep 60"
+        )
+        terminal.visible(f"END-{number}")
+    terminals = []
+    try:
+        for number in range(4):
+            path = (sessions.path / f"tty-{number}").read_text().strip()
+            terminals.append(os.open(path, os.O_RDONLY | os.O_NOCTTY))
+        terminal.child.send("\x1b[<0;50;15M")
+        for target in (65, 35, 50):
+            terminal.child.send("\x1b[<32;51;15M\x1b[<32;52;15M" * 512 + f"\x1b[<32;{target};15M")
+            terminal.wait(lambda: origin(terminal, 2) == (target, 15) and origin(terminal, 3) == (target, 0))
+            widths = [target - 2] * 2 + [98 - target] * 2
+            terminal.wait(lambda: [os.get_terminal_size(tty).columns for tty in terminals] == widths)
+            for number, width in enumerate(widths):
+                start = (0 if number < 2 else target) + 1
+                column = start if width == 33 else start + 32
+                terminal.wait(lambda: any(
+                    terminal.screen.buffer[y][column].data == "中" and f"中END-{number}" in row
+                    for y, row in enumerate(terminal.screen.display)
+                ))
+        terminal.child.send("\x1b[<0;50;15m")
+    finally:
+        for tty in terminals:
+            os.close(tty)
+
+
+def test_drag_updates_four_panes_with_continuous_synchronized_output(sessions):
+    terminal = PaneTerminal(sessions)
+    make_grid(terminal, "down")
+    for number in range(4):
+        terminal.focus(number)
+        terminal.child.sendline(
+            "printf '%04d history\\n' {1..800}; printf '\\033[?1049h'; "
+            f"while true; do printf '\\033[?2026h\\033[2J\\033[HPTY-{number} '; stty size; "
+            "printf '\\033[?2026l'; sleep 0.05; done"
+        )
+        terminal.visible(f"PTY-{number} 13 48")
+    terminal.child.send("\x1b[<0;50;15M")
+    for target, released in ((61, False), (39, False), (52, True)):
+        terminal.child.send(f"\x1b[<0;{target};15m" if released else f"\x1b[<32;{target};15M")
+        for number in range(4):
+            width = target - 2 if number < 2 else 98 - target
+            column = 1 if number < 2 else target + 1
+            row = 1 if number in (0, 3) else 16
+            terminal.wait(lambda: terminal.screen.display[row][column:].startswith(f"PTY-{number} 13 {width}"))
 
 
 def test_double_click_centers_only_the_selected_nested_split(sessions):
