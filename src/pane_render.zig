@@ -84,6 +84,33 @@ pub const State = struct {
     }
 };
 
+pub const Tint = struct {
+    area: Rect,
+    rgb: vt.color.RGB,
+    opacity: u8,
+
+    fn blend(self: Tint, base: u8, accent: u8) u8 {
+        return @intCast((@as(u16, base) * (100 - self.opacity) + @as(u16, accent) * self.opacity + 50) / 100);
+    }
+
+    fn paintRow(self: Tint, screen: *vaxis.Screen, offset: [2]u16, y: usize, colors: *const vt.RenderState.Colors) void {
+        if (y < self.area.y or y >= self.area.y + self.area.height or y < offset[1] or y - offset[1] >= screen.height) return;
+        const start = (y - offset[1]) * screen.width;
+        const left = @min(screen.width, self.area.x -| offset[0]);
+        const right = @min(screen.width, (self.area.x + self.area.width) -| offset[0]);
+        for (screen.buf[start + left .. start + right]) |*cell| {
+            // 反色字符的前景色实际显示在背景上。
+            const bg = if (cell.style.reverse) &cell.style.fg else &cell.style.bg;
+            const base: vt.color.RGB = switch (bg.*) {
+                .default => if (cell.style.reverse) colors.foreground else colors.background,
+                .index => |index| colors.palette[index],
+                .rgb => |rgb| .{ .r = rgb[0], .g = rgb[1], .b = rgb[2] },
+            };
+            bg.* = .{ .rgb = .{ self.blend(base.r, self.rgb.r), self.blend(base.g, self.rgb.g), self.blend(base.b, self.rgb.b) } };
+        }
+    }
+};
+
 pub const Cache = struct {
     const Row = struct {
         text: std.ArrayList(u8) = .empty,
@@ -101,11 +128,19 @@ pub const Cache = struct {
     selected: bool = false,
     zoomed: bool = false,
     previewed: bool = false,
+    tint: ?Tint = null,
     border_color: vaxis.Color = .default,
 
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
         for (self.rows.items) |*row| row.text.deinit(allocator);
         self.rows.deinit(allocator);
+    }
+
+    pub fn setTint(self: *Cache, tint: ?Tint) void {
+        if (std.meta.eql(self.tint, tint)) return;
+        // 预览区域变化时从终端内容重新绘制，避免在已有的颜色上重复混合。
+        self.tint = tint;
+        for (self.rows.items) |*row| row.id = null;
     }
 
     // 绘制新布局前清空移动过的窗格，避免旧边框留在间距内。
@@ -144,16 +179,21 @@ pub fn drawTitle(screen: *vaxis.Screen, rect: Rect, offset: [2]u16, title: []con
     for (title[0..@min(title.len, rect.width - 4)], 0..) |_, i| put(screen, @as(i32, rect.x) + 2 + @as(i32, @intCast(i)) - offset[0], @as(i32, rect.y) - offset[1], .{ .char = .{ .grapheme = title[i..][0..1] }, .style = style });
 }
 
-// 只在边框上绘制提示，保留程序内容和原有标题。标签只使用单列字符。
-pub fn drawMove(cache: *Cache, screen: *vaxis.Screen, rect: Rect, offset: [2]u16, role: enum { source, target, blocked }, label: []const u8, compact: []const u8) !void {
-    const accent: vaxis.Color = .{ .rgb = switch (role) {
-        .source => .{ 0x54, 0xe1, 0xce },
-        .target => .{ 0xff, 0xc8, 0x60 },
-        .blocked => .{ 0xff, 0x89, 0x87 },
-    } };
-    const badge: vaxis.Style = .{ .fg = .{ .rgb = .{ 0x10, 0x18, 0x27 } }, .bg = accent, .bold = true };
+pub fn badgeStyle(background: vt.color.RGB) vaxis.Style {
+    const black = background.contrast(.{ .r = 0, .g = 0, .b = 0 });
+    const white = background.contrast(.{ .r = 255, .g = 255, .b = 255 });
+    return .{
+        .fg = .{ .rgb = if (black >= white) .{ 0, 0, 0 } else .{ 255, 255, 255 } },
+        .bg = .{ .rgb = .{ background.r, background.g, background.b } },
+        .bold = true,
+    };
+}
+
+// 在边框上绘制单列字符的提示，保留程序内容和原有标题。
+pub fn drawMove(cache: *Cache, screen: *vaxis.Screen, rect: Rect, offset: [2]u16, accent: vt.color.RGB, label: []const u8, compact: []const u8) !void {
+    const badge = badgeStyle(accent);
     const title = cache.title[0..cache.title_len];
-    drawBorder(screen, rect, offset, true, true, accent, title);
+    drawBorder(screen, rect, offset, true, true, badge.bg, title);
     drawTitle(screen, rect, offset, title, badge);
     cache.previewed = true;
     screen.cursor_vis = false;
@@ -302,6 +342,7 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
             };
             put(screen, sx, sy, value);
         }
+        if (cache.tint) |tint| tint.paintRow(screen, offset, rect.y + 1 + y, &state.colors);
         row.id = id;
     }
     cache.columns = state.cols;
@@ -372,6 +413,51 @@ test "pane rendering preserves backgrounds and updates borders" {
     try draw(allocator, &cache, &screen, &term, &state, .{ .x = 50, .width = 50, .height = 30 }, .{ 0, 0 }, false, false, selected, "test", false);
     try std.testing.expectEqual(vaxis.Color{ .index = 8 }, screen.readCell(50, 0).?.style.fg);
     try std.testing.expect(!screen.readCell(50, 0).?.style.bold);
+}
+
+test "preview blends visible backgrounds once across incremental updates and restores application colors" {
+    const allocator = std.testing.allocator;
+    var term = try vt.Terminal.init(std.testing.io, allocator, .{ .cols = 13, .rows = 5 });
+    defer term.deinit(allocator);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    var state: State = .{};
+    defer state.deinit(allocator);
+    var cache: Cache = .{};
+    defer cache.deinit(allocator);
+    var screen = try vaxis.Screen.init(allocator, .{ .cols = 10, .rows = 4, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(allocator);
+    const rect: Rect = .{ .width = 15, .height = 7 };
+    const offset = [2]u16{ 2, 1 };
+    const tint: Tint = .{
+        .area = .{ .x = 1, .y = 1, .width = 13, .height = 5 },
+        .rgb = .{ .r = 110, .g = 80, .b = 50 },
+        .opacity = 50,
+    };
+    stream.nextSlice("\x1b[1;2H\x1b[48;2;10;20;30mA\x1b[48;5;196mB\x1b[0;7;38;2;30;60;90;48;2;1;2;3mC\x1b[0m界");
+    for (0..8) |i| {
+        stream.nextSlice(if (i % 2 == 0) "\x1b[2;3HX" else "\x1b[2;3HY");
+        try state.update(allocator, &term);
+        cache.setTint(tint);
+        try draw(allocator, &cache, &screen, &term, &state, rect, offset, false, false, .default, "test", i == 0);
+        try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 60, 50, 40 } }, screen.readCell(0, 0).?.style.bg);
+        try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 183, 40, 25 } }, screen.readCell(1, 0).?.style.bg);
+        const inverse = screen.readCell(2, 0).?.style;
+        try std.testing.expect(inverse.reverse);
+        try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 70, 70, 70 } }, inverse.fg);
+        try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 1, 2, 3 } }, inverse.bg);
+        try std.testing.expectEqualStrings("界", screen.readCell(3, 0).?.char.grapheme);
+        try std.testing.expectEqualStrings(if (i % 2 == 0) "X" else "Y", screen.readCell(1, 1).?.char.grapheme);
+        for ([_][2]u16{ .{ 3, 0 }, .{ 1, 1 }, .{ 9, 3 } }) |pos| {
+            try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 55, 40, 25 } }, screen.readCell(pos[0], pos[1]).?.style.bg);
+        }
+    }
+    cache.setTint(null);
+    try draw(allocator, &cache, &screen, &term, &state, rect, offset, false, false, .default, "test", false);
+    try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 10, 20, 30 } }, screen.readCell(0, 0).?.style.bg);
+    try std.testing.expectEqual(vaxis.Color{ .index = 196 }, screen.readCell(1, 0).?.style.bg);
+    try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 30, 60, 90 } }, screen.readCell(2, 0).?.style.fg);
+    try std.testing.expectEqual(vaxis.Color.default, screen.readCell(9, 3).?.style.bg);
 }
 
 test "pane rendering retains text through partial updates and clears wide cells" {

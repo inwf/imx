@@ -69,6 +69,25 @@ pub const Drag = struct {
 pub const Drop = struct {
     target: usize,
     action: enum { swap, left, right, above, below, blocked },
+
+    pub fn previewArea(self: Drop, rect: Rect) ?Rect {
+        var area: Rect = .{ .x = rect.x + 1, .y = rect.y + 1, .width = rect.width - 2, .height = rect.height - 2 };
+        switch (self.action) {
+            .blocked => return null,
+            .swap => {},
+            .left => area.width /= 2,
+            .right => {
+                area.x += area.width / 2;
+                area.width -= area.width / 2;
+            },
+            .above => area.height /= 2,
+            .below => {
+                area.y += area.height / 2;
+                area.height -= area.height / 2;
+            },
+        }
+        return area;
+    }
 };
 
 fn atCorner(rect: Rect, point: Point) bool {
@@ -791,6 +810,22 @@ fn expectTiling(layout: *const Layout) !void {
         area += @as(u32, tile.box[0].length()) * tile.box[1].length();
     }
     try std.testing.expectEqual(@as(u32, layout.extent[0]) * layout.extent[1], area);
+}
+
+test "move preview partitions odd pane interiors without gaps or borders" {
+    const rect: Rect = .{ .x = 7, .y = 3, .width = 15, .height = 7 };
+    var drop: Drop = .{ .target = 1, .action = .swap };
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 4, .width = 13, .height = 5 }, drop.previewArea(rect).?);
+    drop.action = .left;
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 4, .width = 6, .height = 5 }, drop.previewArea(rect).?);
+    drop.action = .right;
+    try std.testing.expectEqual(Rect{ .x = 14, .y = 4, .width = 7, .height = 5 }, drop.previewArea(rect).?);
+    drop.action = .above;
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 4, .width = 13, .height = 2 }, drop.previewArea(rect).?);
+    drop.action = .below;
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 6, .width = 13, .height = 3 }, drop.previewArea(rect).?);
+    drop.action = .blocked;
+    try std.testing.expect(drop.previewArea(rect) == null);
 }
 
 test "the four corners of a junction select distinct panes and Alt resizes both rows" {

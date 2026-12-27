@@ -18,7 +18,11 @@ DEFAULT_SETTINGS = {
     "prompt": {"show_session": True},
     "list": {"created_format": "%m-%d %H:%M:%S"},
     "completion": {"enabled": True},
-    "panes": {"mouse": False, "confirm_session_close": True, "focused_border_color": "#969CD5"},
+    "panes": {
+        "mouse": False, "confirm_session_close": True, "focused_border_color": "#969CD5",
+        "move_source_color": "#54E1CE", "move_target_color": "#FFC860",
+        "move_blocked_color": "#FF8987", "move_preview_opacity": 25,
+    },
 }
 
 
@@ -199,6 +203,12 @@ def test_invalid_list_configuration_fails_before_creating_runtime(sessions, valu
     ("[panes]\nmouses = true", "UnknownConfigurationOption"),
     ("[panes]\nfocused_border_color = true", "FocusedBorderColorMustBeString"),
     ("[panes]\nfocused_border_colour = '#123456'", "UnknownConfigurationOption"),
+    ("[panes]\nmove_source_color = '#abcd'", "InvalidMoveColor"),
+    ("[panes]\nmove_target_color = '#xy7654'", "InvalidMoveColor"),
+    ("[panes]\nmove_blocked_color = 0", "MoveColorMustBeString"),
+    ("[panes]\nmove_preview_opacity = -1", "InvalidMovePreviewOpacity"),
+    ("[panes]\nmove_preview_opacity = 101", "InvalidMovePreviewOpacity"),
+    ("[panes]\nmove_preview_opacity = 0.5", "MovePreviewOpacityMustBeInteger"),
     *[(f"[panes]\nfocused_border_color = '{color}'", "InvalidFocusedBorderColor") for color in [
         "", "red", "123456", "#123", "#12345678", "#12GG56", " #123456", "#123456 ", "#+1FFFF", "#0_0_0_", "#１２３４５６",
     ]],

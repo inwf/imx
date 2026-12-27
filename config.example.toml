@@ -22,8 +22,8 @@ enabled = true
 # 修改后在当前界面的会话或普通 shell 窗格中执行 imx reload 生效。
 # Run imx reload from a session or plain shell pane in the current interface to apply changes.
 
-# 启用鼠标聚焦、历史滚动、分隔线拖动、文字选择、会话列表选择和预览历史滚动。
-# Enable mouse focus, history scrolling, separator dragging, text selection, session list selection, and preview history scrolling.
+# 启用鼠标聚焦、历史滚动、拖动直边调整大小、拖动角落移动窗格、文字选择、会话列表选择和预览历史滚动。
+# Enable mouse focus, history scrolling, edge resizing, corner dragging, text selection, session selection, and preview scrolling.
 mouse = false
 
 # 关闭窗格会终止可写会话时，请求确认。设置为 false 后立即终止会话及其中的程序。
@@ -33,6 +33,16 @@ confirm_session_close = true
 # 设置聚焦窗格的边框和标题颜色（"#RRGGBB"）。
 # Set the focused pane's border and title color ("#RRGGBB").
 focused_border_color = "#969CD5"
+
+# 拖动角落时，分别设置原窗格、目标窗格和空间不足提示的颜色（"#RRGGBB"）。
+# Set colors for the source, target, and insufficient space warning during a corner drag ("#RRGGBB").
+move_source_color = "#54E1CE"
+move_target_color = "#FFC860"
+move_blocked_color = "#FF8987"
+
+# 设置目标区域的背景不透明度（0 至 100）。设为 0 时仅显示边框和提示。
+# Set the target overlay opacity (0 to 100). Use 0 to show only borders and labels.
+move_preview_opacity = 25
 
 # 设置左右相邻窗格之间的空白列数，范围为 0 至 255。
 # Set the blank columns between side-by-side panes, from 0 to 255.

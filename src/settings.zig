@@ -37,6 +37,13 @@ const Context = struct {
     }
 };
 
+pub const MovePreview = struct {
+    source_color: vt.color.RGB = .{ .r = 0x54, .g = 0xe1, .b = 0xce },
+    target_color: vt.color.RGB = .{ .r = 0xff, .g = 0xc8, .b = 0x60 },
+    blocked_color: vt.color.RGB = .{ .r = 0xff, .g = 0x89, .b = 0x87 },
+    opacity: u8 = 25,
+};
+
 pub const Settings = struct {
     show_session: bool = true,
     completion_enabled: bool = true,
@@ -44,6 +51,7 @@ pub const Settings = struct {
     mouse_enabled: bool = false,
     confirm_session_close: bool = true,
     focused_border_color: vt.color.RGB = .{ .r = 0x96, .g = 0x9c, .b = 0xd5 },
+    move_preview: MovePreview = .{},
     horizontal_gap: u16 = 0,
     vertical_gap: u16 = 0,
     created_format: ?[:0]u8 = null,
@@ -115,6 +123,16 @@ fn validateKeys(context: Context, table: toml.toml_datum_t, allowed: []const []c
     }
 }
 
+fn paneColor(entry: Context, color: toml.toml_datum_t, comptime type_error: anyerror, comptime format_error: anyerror) !vt.color.RGB {
+    if (color.type != toml.TOML_STRING) return entry.reject(type_error, "expected a string in #RRGGBB format");
+    const value = color.u.str.ptr[0..@intCast(color.u.str.len)];
+    const message = "expected # followed by six hexadecimal digits (#RRGGBB)";
+    if (value.len != 7 or value[0] != '#') return entry.reject(format_error, message);
+    var rgb: [3]u8 = undefined;
+    _ = std.fmt.hexToBytes(&rgb, value[1..]) catch return entry.reject(format_error, message);
+    return .{ .r = rgb[0], .g = rgb[1], .b = rgb[2] };
+}
+
 fn parseDocument(context: Context, contents: []const u8) !Settings {
     if (!std.unicode.utf8ValidateSlice(contents)) return context.reject(error.InvalidConfigurationUtf8, "expected UTF-8 text");
     const result = toml.toml_parse(contents.ptr, @intCast(contents.len));
@@ -173,7 +191,10 @@ fn parseDocument(context: Context, contents: []const u8) !Settings {
     if (panes.type != toml.TOML_UNKNOWN) {
         const field = context.child("panes");
         if (panes.type != toml.TOML_TABLE) return field.reject(error.InvalidPanesConfiguration, "expected a table");
-        try validateKeys(field, panes, &.{ "mouse", "confirm_session_close", "focused_border_color", "horizontal_gap", "vertical_gap" });
+        try validateKeys(field, panes, &.{
+            "mouse",             "confirm_session_close", "focused_border_color", "horizontal_gap",       "vertical_gap",
+            "move_source_color", "move_target_color",     "move_blocked_color",   "move_preview_opacity",
+        });
         const mouse = toml.toml_get(panes, "mouse");
         if (mouse.type != toml.TOML_UNKNOWN) {
             if (mouse.type != toml.TOML_BOOLEAN) return field.child("mouse").reject(error.PaneMouseMustBeBoolean, "expected a boolean (true or false)");
@@ -186,11 +207,21 @@ fn parseDocument(context: Context, contents: []const u8) !Settings {
         }
         const color = toml.toml_get(panes, "focused_border_color");
         if (color.type != toml.TOML_UNKNOWN) {
-            const entry = field.child("focused_border_color");
-            if (color.type != toml.TOML_STRING) return entry.reject(error.FocusedBorderColorMustBeString, "expected a string in #RRGGBB format");
-            const value = color.u.str.ptr[0..@intCast(color.u.str.len)];
-            if (value.len != 7 or value[0] != '#') return entry.reject(error.InvalidFocusedBorderColor, "expected # followed by six hexadecimal digits (#RRGGBB)");
-            preferences.focused_border_color = vt.color.RGB.parse(value) catch return entry.reject(error.InvalidFocusedBorderColor, "expected # followed by six hexadecimal digits (#RRGGBB)");
+            preferences.focused_border_color = try paneColor(field.child("focused_border_color"), color, error.FocusedBorderColorMustBeString, error.InvalidFocusedBorderColor);
+        }
+        inline for (.{ "source_color", "target_color", "blocked_color" }) |name| {
+            const key = "move_" ++ name;
+            const value = toml.toml_get(panes, key);
+            if (value.type != toml.TOML_UNKNOWN) {
+                @field(preferences.move_preview, name) = try paneColor(field.child(key), value, error.MoveColorMustBeString, error.InvalidMoveColor);
+            }
+        }
+        const opacity = toml.toml_get(panes, "move_preview_opacity");
+        if (opacity.type != toml.TOML_UNKNOWN) {
+            const entry = field.child("move_preview_opacity");
+            if (opacity.type != toml.TOML_INT64) return entry.reject(error.MovePreviewOpacityMustBeInteger, "expected an integer from 0 to 100");
+            if (opacity.u.int64 < 0 or opacity.u.int64 > 100) return entry.reject(error.InvalidMovePreviewOpacity, "expected an integer from 0 to 100");
+            preferences.move_preview.opacity = @intCast(opacity.u.int64);
         }
         inline for (.{ "horizontal_gap", "vertical_gap" }) |name| {
             const gap = toml.toml_get(panes, name);
@@ -250,6 +281,7 @@ test "default configuration matches built-in settings" {
     try std.testing.expectEqual(defaults.mouse_enabled, preferences.mouse_enabled);
     try std.testing.expectEqual(defaults.confirm_session_close, preferences.confirm_session_close);
     try std.testing.expectEqualDeep(defaults.focused_border_color, preferences.focused_border_color);
+    try std.testing.expectEqualDeep(defaults.move_preview, preferences.move_preview);
     try std.testing.expectEqual(defaults.horizontal_gap, preferences.horizontal_gap);
     try std.testing.expectEqual(defaults.vertical_gap, preferences.vertical_gap);
     try std.testing.expectEqualStrings(defaults.createdFormat(), preferences.createdFormat());
@@ -263,6 +295,14 @@ test "TOML prompt settings validate types and names" {
     try std.testing.expect(!(try parse(allocator, "prompt = { show_session = false }\n")).show_session);
     try std.testing.expectError(error.PromptShowSessionMustBeBoolean, parse(allocator, "[prompt]\nshow_session = 'true'\n"));
     try std.testing.expectError(error.UnknownConfigurationOption, parse(allocator, "[prompt]\nshow_sessions = true\n"));
+}
+
+test "TOML pane colors require exactly six hexadecimal digits" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidFocusedBorderColor, parse(allocator, "[panes]\nfocused_border_color = '#abc   '\n"));
+    try std.testing.expectError(error.InvalidMoveColor, parse(allocator, "[panes]\nmove_source_color = '#abc   '\n"));
+    const preferences = try parse(allocator, "[panes]\nmove_target_color = '#aB008F'\n");
+    try std.testing.expectEqual(vt.color.RGB{ .r = 0xab, .g = 0, .b = 0x8f }, preferences.move_preview.target_color);
 }
 
 test "TOML pane mouse mode defaults to disabled and validates types" {

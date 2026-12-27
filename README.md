@@ -183,8 +183,13 @@ With mouse mode enabled, drag a straight edge of a separator or the gap between 
 
 - In a two-by-two grid, drag the lower half of the vertical separator to widen the bottom-left pane independently of the top row. Hold **Alt** and drag the intersection horizontally to adjust both rows, or vertically to adjust both columns. Your terminal must forward Alt+drag to imx.
 - To extend a corner pane along a whole side of the window, pull its inner border all the way to the opposite window edge. For example, pull the top border of the bottom-left pane to the top of the window to fill the left side.
-- To swap panes, drag **any corner** of one pane into another pane or onto one of its corners. Teal and gold double borders highlight the two panes. Check the pane numbers next to `SWAP` and release to exchange positions. Press **Esc** or drop back on the original pane to cancel.
-- To move a pane beside another, drag a corner onto a straight edge of the target pane. The preview shows the direction or `NO ROOM` if the panes cannot fit. Release to divide the space equally. Each pane keeps its number, shell, session, and history.
+
+Drag **any corner** to move a pane. A teal double border marks the original pane. The gold preview follows the pointer in the target pane.
+
+- Over the content or a corner, the whole pane lights up and `↔ Swap` appears. Release to exchange positions.
+- Over a straight edge, the corresponding half lights up. The label shows `← Move left`, `→ Move right`, `↑ Move above`, or `↓ Move below`. Release to split the available space equally. A red `NO ROOM` warning means the layout will stay as it is.
+
+Press **Esc** or release over the original pane or a gap to cancel. Each pane keeps its number, shell, session, and history.
 
 Double-click either edge of a separator or the gap between its edges to equalize the two panes next to the pointer. With three panes measuring 60, 30, and 30 columns, double-clicking the first separator gives widths of 45, 45, and 30. A horizontal separator equalizes heights. Panes sharing the same separator move with it, subject to their minimum sizes.
 
@@ -206,7 +211,7 @@ Closing the terminal discards the layout and terminates the plain pane shells wh
 
 ### 5. Make it yours
 
-Running `imx`, `imx ls`, `imx list`, `imx attach <name>`, or `imx read <name>` automatically creates `~/.config/imx/config.toml` when it is missing, with settings for the session prompt, completion, the `CREATED` format, mouse mode, and focused pane color, and comments in English and Simplified Chinese. If `XDG_CONFIG_HOME` is set to a nonempty value, the file is created at `$XDG_CONFIG_HOME/imx/config.toml`. Existing files keep their contents and permissions.
+Running `imx`, `imx ls`, `imx list`, `imx attach <name>`, or `imx read <name>` automatically creates `~/.config/imx/config.toml` when it is missing. The file includes session prompt, completion, `CREATED` format, and pane settings with comments in English and Simplified Chinese. If `XDG_CONFIG_HOME` is set to a nonempty value, the file is created at `$XDG_CONFIG_HOME/imx/config.toml`. Existing files keep their contents and permissions.
 
 The generated file contains the following defaults:
 
@@ -222,7 +227,12 @@ enabled = true
 
 [panes]
 mouse = false
+confirm_session_close = true
 focused_border_color = "#969CD5"
+move_source_color = "#54E1CE"
+move_target_color = "#FFC860"
+move_blocked_color = "#FF8987"
+move_preview_opacity = 25
 ```
 
 The [full configuration template](config.example.toml) lists every option with concise English and Chinese comments; active entries use built-in defaults. Copy the `[keybindings]` entries you want to customize into your configuration. Detailed behavior and when changes take effect are covered below and in the [usage guide](docs/usage.md#配置文件与会话提示符).
@@ -233,13 +243,15 @@ After editing pane settings or shortcuts, run this command from a session or pla
 imx reload
 ```
 
-It reloads all shortcuts, mouse mode, session close confirmation, focused border color, and pane gaps for that interface, including its read-only panes. It reads the configuration path selected when the interface started and preserves sessions, history, focus, zoom, and layout proportions. Invalid or missing configuration leaves the current settings in place and reports an error. Other interfaces keep their settings. The interface and its clients must support reload; invoking the command inside a session also requires backend support. See [reloading configuration](docs/usage.md#重新加载配置) for details.
+It reloads all shortcuts and pane settings, including move preview colors and opacity, for that interface and its read-only panes. It reads the configuration path selected when the interface started and preserves sessions, history, focus, zoom, and layout proportions. Invalid or missing configuration leaves the current settings in place and reports an error. Other interfaces keep their settings. The interface and its clients must support reload. Invoking the command inside a session also requires backend support. See [reloading configuration](docs/usage.md#重新加载配置) for details.
 
 - **`prompt.show_session`** shows `[dev] ` before the prompt of new Bash, Zsh, and Fish shells inside sessions, keeping the prompt's path, colors, and theme. The next `imx attach` installs the integration between `# BEGIN imx shell integration` and `# END imx shell integration` markers in your shell startup files. Set the option to `false` and attach again to remove it. The default is `true`, including when the option is omitted.
 - **`list.created_format`** formats the `CREATED` column with `strftime` fields. The default shows `10-30 14:05:09`; `%Y-%m-%d %H:%M:%S` adds the year.
 - **`completion.enabled`** switches Tab completion of commands and session names. The default is `true`.
 - **`panes.mouse`** enables imx mouse focus, separator resizing, history scrolling, pane text selection, and session selection and preview history scrolling in `imx select`. The default is `false`, including when omitted. At shell prompts, the terminal handles selection and copying while this option is off. A new `imx select` reads the current setting when opened.
 - **`panes.focused_border_color`** sets the focused pane's border and title color with a `"#RRGGBB"` string. The default is `"#969CD5"`, including when omitted. It applies to attached sessions and plain shell panes.
+- **`panes.move_source_color`**, **`panes.move_target_color`**, and **`panes.move_blocked_color`** set the colors of the original pane, the target preview, and the insufficient space warning during a corner drag. Each accepts a `"#RRGGBB"` string. Labels use black or white text for contrast.
+- **`panes.move_preview_opacity`** controls how much of the target color is blended into the existing background. It accepts an integer from `0` to `100` and defaults to `25`. At `0`, only borders and labels appear. At `100`, the highlighted background uses the solid target color.
 - **`panes.horizontal_gap` / `panes.vertical_gap`** set blank columns / rows between adjacent pane borders. Both default to `0` and accept integers from `0` to `255`.
 - **`keybindings.split_right`**, **`keybindings.split_down`** split the focused pane horizontally across the screen or vertically down it. Defaults are Alt+D and Alt+Shift+D; `alt` means Option on macOS. Each new pane starts a plain shell in the current directory. Duplicate shortcuts are rejected.
 - **`panes.confirm_session_close`** asks for confirmation before closing a pane terminates its writable session. Press **Enter** to confirm. Defaults to `true`.
