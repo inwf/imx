@@ -74,6 +74,59 @@ def test_reload_from_plain_pane_updates_existing_and_new_connections(sessions):
     sessions.wait(lambda: all(row["CLIENTS"] == "0" for row in sessions.sessions()))
 
 
+def test_reload_move_preview_colors_and_opacity(sessions, mouse_mode):
+    path = configuration(sessions)
+    custom = (
+        "[panes]\nmouse = true\nmove_source_color = '#0A0b0C'\n"
+        "move_target_color = '#F0C080'\nmove_blocked_color = '#661122'\n"
+    )
+    path.write_text(custom + "move_preview_opacity = 50\n")
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    environment = pane_environment(terminal)
+    drag(terminal, (100, 1), (25, 30), release=False)
+    terminal.visible("↓ Move below")
+    assert terminal.screen.buffer[0][50].fg == "0a0b0c"
+    assert terminal.screen.buffer[0][53].fg == "ffffff"
+    assert terminal.screen.buffer[0][0].fg == "f0c080"
+    assert terminal.screen.buffer[0][3].fg == "000000"
+    assert terminal.screen.buffer[14][24].bg == "default"
+    assert terminal.screen.buffer[15][24].bg == "786040"
+
+    path.write_text("[panes]\nmouse = true\nmove_target_color = '#1040AE'\nmove_preview_opacity = 100\n")
+    subprocess.run([str(sessions.binary), "reload"], env=environment, check=True, capture_output=True, timeout=5)
+    terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌" and not terminal.screen.cursor.hidden)
+    assert terminal.screen.buffer[15][24].bg == "default"
+    terminal.child.send("\x1b[<0;25;30m")
+
+    path.write_text(custom + "move_preview_opacity = 101\n")
+    assert "panes.move_preview_opacity" in reload_terminal(terminal, success=False)
+    assert origin(terminal, 1) == (50, 0)
+    drag(terminal, (100, 1), (25, 15), release=False)
+    terminal.visible("↔ Swap")
+    assert terminal.screen.buffer[0][50].fg == "54e1ce"
+    assert terminal.screen.buffer[0][0].fg == "1040ae"
+    assert terminal.screen.buffer[15][24].bg == "1040ae"
+    terminal.child.send("\x1b[<0;100;1m")
+    terminal.wait(lambda: not terminal.screen.cursor.hidden)
+
+    path.write_text(custom + "move_preview_opacity = 0\n")
+    reload_terminal(terminal)
+    terminal.screen.resize(lines=5, columns=24)
+    terminal.child.setwinsize(5, 24)
+    terminal.wait(lambda: origin(terminal, 1) == (12, 0))
+    drag(terminal, (13, 1), (6, 1), release=False)
+    terminal.visible("NO ROOM")
+    assert terminal.screen.buffer[0][0].fg == "661122"
+    terminal.child.send("\x1b[<32;12;3M")
+    terminal.visible("→ Right")
+    assert terminal.screen.buffer[0][0].fg == "f0c080"
+    assert terminal.screen.buffer[2][9].bg == "default"
+    terminal.child.send("\x1b[<0;12;3m")
+    terminal.wait(lambda: not terminal.screen.cursor.hidden)
+
+
 def test_reload_changes_only_the_invoking_interface_of_a_shared_session(sessions):
     first = PaneTerminal(sessions)
     second = PaneTerminal(sessions, initialize=False)

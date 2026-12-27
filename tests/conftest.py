@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -104,8 +105,9 @@ class ScreenProcess(pexpect.spawn):
 
 class SessionEnvironment:
     def __init__(self):
-        self.path = ROOT / "work/t" / uuid.uuid4().hex[:8]
-        self.path.mkdir(parents=True)
+        directory = ROOT / "work/t"
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = Path(tempfile.mkdtemp(prefix="", dir=directory))
         self.runtime = self.path / "run"
         self.home = self.path / "home"
         self.home.mkdir(mode=0o700)

@@ -58,16 +58,42 @@ pub const Drag = struct {
     press: Point,
     lines: [2]?Separator = .{ null, null },
     source: ?usize = null,
-
-    pub fn outer(self: Drag) bool {
-        return self.lines[0] == null and self.lines[1] == null;
-    }
+    kind: enum { separator, corner, outer } = .separator,
 
     fn line(self: Drag, point: Point) Separator {
         const horizontal = @abs(point[0] - self.press[0]) >= @abs(point[1] - self.press[1]);
         return if (horizontal) self.lines[0] orelse self.lines[1].? else self.lines[1] orelse self.lines[0].?;
     }
 };
+
+pub const Drop = struct {
+    target: usize,
+    action: enum { swap, left, right, above, below, blocked },
+
+    pub fn previewArea(self: Drop, rect: Rect) ?Rect {
+        var area: Rect = .{ .x = rect.x + 1, .y = rect.y + 1, .width = rect.width - 2, .height = rect.height - 2 };
+        switch (self.action) {
+            .blocked => return null,
+            .swap => {},
+            .left => area.width /= 2,
+            .right => {
+                area.x += area.width / 2;
+                area.width -= area.width / 2;
+            },
+            .above => area.height /= 2,
+            .below => {
+                area.y += area.height / 2;
+                area.height -= area.height / 2;
+            },
+        }
+        return area;
+    }
+};
+
+fn atCorner(rect: Rect, point: Point) bool {
+    return (point[0] == rect.x or point[0] == rect.x + rect.width - 1) and
+        (point[1] == rect.y or point[1] == rect.y + rect.height - 1);
+}
 
 // 每条连续分隔线是一个顶点，每个窗格连接它两侧的顶点。
 // 按坐标排序后可以沿两个方向遍历，分别计算最小尺寸和实际位置。
@@ -572,12 +598,17 @@ pub const Layout = struct {
         self.rememberChanges();
     }
 
-    pub fn beginDrag(self: *Layout, press: Point) ?Drag {
+    pub fn beginDrag(self: *Layout, press: Point, alt: bool) ?Drag {
         if (self.tiles.items.len < 2 or !self.canvas().contains(press[0], press[1])) return null;
         var drag: Drag = .{ .press = press };
         var nearest: Point = @splat(std.math.maxInt(i32));
         for (self.tiles.items, 0..) |tile, i| {
             const box = tile.box;
+            // 十字交点的四个角分别属于各自的窗格，按住 Alt 可拖动整个交点。
+            if (!alt and atCorner(self.rect(i), press)) {
+                self.snapshot();
+                return .{ .press = press, .source = i, .kind = .corner };
+            }
             for (axes) |axis| {
                 const cross = 1 - axis;
                 const side = box[axis];
@@ -598,7 +629,18 @@ pub const Layout = struct {
                 drag.lines[axis] = .{ .axis = axis, .position = side.end, .span = box[cross] };
             }
         }
-        if (drag.outer() and drag.source == null) return null;
+        // T 形交点的一侧可能是完整直边。按下直边只调整这条边所在的方向。
+        if (drag.source) |index| {
+            const bounds = self.rect(index);
+            if (!atCorner(bounds, press)) {
+                const vertical = press[0] == bounds.x or press[0] == bounds.x + bounds.width - 1;
+                drag.lines[if (vertical) @as(usize, 1) else 0] = null;
+            }
+        }
+        if (drag.lines[0] == null and drag.lines[1] == null) {
+            if (drag.source == null) return null;
+            drag.kind = .outer;
+        }
         for (axes) |axis| {
             if (drag.lines[axis]) |*line| line.* = self.connected(axis, line.position, line.span);
         }
@@ -645,7 +687,7 @@ pub const Layout = struct {
     }
 
     pub fn center(self: *Layout, drag: Drag) void {
-        if (drag.outer()) return;
+        if (drag.kind != .separator) return;
         const line = drag.line(drag.press);
         const axis = line.axis;
         const cross = 1 - axis;
@@ -690,38 +732,58 @@ pub const Layout = struct {
         return true;
     }
 
-    fn relocate(self: *Layout, index: usize, target: usize, point: Point) void {
-        const box = self.tiles.items[target].box;
-        for (axes) |axis| {
-            const start = point[axis] == box[axis].start;
-            if (!start and point[axis] != box[axis].end - self.gap[axis] - 1) continue;
-            self.vacate(index);
-            if (self.tiles.items[target].box[axis].length() < 2 * (minimum[axis] + self.gap[axis])) {
-                self.restoreDrag();
-                return;
-            }
-            self.divide(target, if (start) index else target, if (start) target else index, axis);
-            return;
+    // 预览和松开时使用相同的目标判定。停留在原窗格或间距内时不移动。
+    pub fn dropAt(self: *Layout, source: usize, point: Point) ?Drop {
+        for (self.tiles.items, 0..) |tile, target| {
+            const bounds = self.rect(target);
+            if (source == target or !bounds.contains(point[0], point[1])) continue;
+            if (!atCorner(bounds, point)) for (axes) |axis| {
+                const start = point[axis] == tile.box[axis].start;
+                if (!start and point[axis] != tile.box[axis].end - self.gap[axis] - 1) continue;
+                // 腾出原位置后，目标窗格可能变宽或变高。
+                self.vacate(source);
+                defer self.restoreDrag();
+                if (self.tiles.items[target].box[axis].length() < 2 * (minimum[axis] + self.gap[axis]))
+                    return .{ .target = target, .action = .blocked };
+                return .{ .target = target, .action = if (axis == 0)
+                    (if (start) .left else .right)
+                else
+                    (if (start) .above else .below) };
+            };
+            return .{ .target = target, .action = .swap };
         }
-        std.mem.swap(Box, &self.tiles.items[index].box, &self.tiles.items[target].box);
+        return null;
+    }
+
+    fn relocate(self: *Layout, source: usize, drop: Drop) void {
+        switch (drop.action) {
+            .blocked => return,
+            .swap => std.mem.swap(Box, &self.tiles.items[source].box, &self.tiles.items[drop.target].box),
+            .left, .right, .above, .below => {
+                const start = drop.action == .left or drop.action == .above;
+                const axis: usize = if (drop.action == .left or drop.action == .right) 0 else 1;
+                self.vacate(source);
+                self.divide(drop.target, if (start) source else drop.target, if (start) drop.target else source, axis);
+            },
+        }
     }
 
     pub fn dragTo(self: *Layout, drag: Drag, point: Point) void {
         // 每次都以按下时的布局计算，快速拖动、反向拖动和合并鼠标事件的结果一致。
         self.restoreDrag();
         if (std.meta.eql(point, drag.press)) return;
+        if (drag.kind == .corner) {
+            const source = drag.source.?;
+            if (self.dropAt(source, point)) |drop| self.relocate(source, drop);
+            return;
+        }
+        if (drag.kind == .outer) return;
         const junction = drag.lines[0] != null and drag.lines[1] != null;
         if (drag.source) |index| {
             const box = self.tiles.items[index].box;
             const axis: usize = if (drag.lines[0] != null) 0 else 1;
             const cross = 1 - axis;
-            if (drag.outer() or (!junction and !box[cross].contains(point[cross]))) {
-                for (self.tiles.items, 0..) |_, i| {
-                    if (i == index or !self.rect(i).contains(point[0], point[1])) continue;
-                    return self.relocate(index, i, point);
-                }
-            }
-            if (!junction and !drag.outer()) {
+            if (!junction and box[cross].contains(point[cross])) {
                 const side = box[axis];
                 const last = self.extent[axis] - self.gap[axis] - 1;
                 if ((point[axis] == 0 and side.end == self.extent[axis]) or (point[axis] == last and side.start == 0)) {
@@ -729,7 +791,6 @@ pub const Layout = struct {
                 }
             }
         }
-        if (drag.outer()) return;
         const line = drag.line(point);
         self.slide(line, point[line.axis] - drag.press[line.axis]);
     }
@@ -749,6 +810,56 @@ fn expectTiling(layout: *const Layout) !void {
         area += @as(u32, tile.box[0].length()) * tile.box[1].length();
     }
     try std.testing.expectEqual(@as(u32, layout.extent[0]) * layout.extent[1], area);
+}
+
+test "move preview partitions odd pane interiors without gaps or borders" {
+    const rect: Rect = .{ .x = 7, .y = 3, .width = 15, .height = 7 };
+    var drop: Drop = .{ .target = 1, .action = .swap };
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 4, .width = 13, .height = 5 }, drop.previewArea(rect).?);
+    drop.action = .left;
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 4, .width = 6, .height = 5 }, drop.previewArea(rect).?);
+    drop.action = .right;
+    try std.testing.expectEqual(Rect{ .x = 14, .y = 4, .width = 7, .height = 5 }, drop.previewArea(rect).?);
+    drop.action = .above;
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 4, .width = 13, .height = 2 }, drop.previewArea(rect).?);
+    drop.action = .below;
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 6, .width = 13, .height = 3 }, drop.previewArea(rect).?);
+    drop.action = .blocked;
+    try std.testing.expect(drop.previewArea(rect) == null);
+}
+
+test "the four corners of a junction select distinct panes and Alt resizes both rows" {
+    const allocator = std.testing.allocator;
+    var layout = try Layout.init(allocator, .{ .cols = 100, .rows = 30 }, .{ 0, 0 });
+    defer layout.deinit(allocator);
+    try layout.split(allocator, 0, .down);
+    try layout.split(allocator, 0, .right);
+    try layout.split(allocator, 1, .right);
+    for ([_]Point{ .{ 49, 14 }, .{ 49, 15 }, .{ 50, 14 }, .{ 50, 15 } }, 0..) |point, index| {
+        const corner = layout.beginDrag(point, false).?;
+        try std.testing.expectEqual(.corner, corner.kind);
+        try std.testing.expectEqual(index, corner.source.?);
+    }
+    const separator = layout.beginDrag(.{ 49, 14 }, true).?;
+    try std.testing.expectEqual(.separator, separator.kind);
+    layout.dragTo(separator, .{ 59, 14 });
+    try std.testing.expectEqual(60, layout.rect(0).width);
+    try std.testing.expectEqual(60, layout.rect(1).width);
+    try expectTiling(&layout);
+}
+
+test "straight edge at a T junction keeps its resize axis past the endpoint" {
+    const allocator = std.testing.allocator;
+    var layout = try Layout.init(allocator, .{ .cols = 100, .rows = 30 }, .{ 0, 0 });
+    defer layout.deinit(allocator);
+    try layout.split(allocator, 0, .right);
+    try layout.split(allocator, 1, .down);
+    const edge = layout.beginDrag(.{ 49, 14 }, false).?;
+    layout.dragTo(edge, .{ 53, 26 });
+    try std.testing.expectEqual(54, layout.rect(0).width);
+    try std.testing.expectEqual(15, layout.rect(1).height);
+    try std.testing.expectEqual(15, layout.rect(2).y);
+    try expectTiling(&layout);
 }
 
 test "equal neighbors retain their shares after resizing an off-center split with gaps" {
@@ -836,7 +947,7 @@ test "editing one compressed row preserves the proportions of the other row" {
         try layout.fit(.{ .cols = 40, .rows = 30 }, layout.gap);
         try std.testing.expectEqual(28, layout.rect(1).width);
         if (mouse) {
-            const drag = layout.beginDrag(.{ 20, 7 }).?;
+            const drag = layout.beginDrag(.{ 20, 7 }, false).?;
             layout.dragTo(drag, .{ 24, 7 });
             layout.rememberChanges();
         } else {
@@ -917,7 +1028,7 @@ test "editing a tiling preserves coverage and minimum sizes" {
                     point[a] = if (random.uintLessThan(u8, 4) == 0) (if (random.boolean()) 0 else limit - 1) else random.uintLessThan(u16, limit);
                 }
                 press[axis] = if (random.boolean()) box[axis].start else box[axis].end - layout.gap[axis] - 1;
-                const drag = layout.beginDrag(press) orelse continue;
+                const drag = layout.beginDrag(press, false) orelse continue;
                 if (random.uintLessThan(u8, 5) == 0) layout.center(drag) else layout.dragTo(drag, point);
                 layout.rememberChanges();
             },

@@ -304,7 +304,8 @@ const App = struct {
     mouse_enabled: bool,
     confirm_session_close: bool,
     mouse_mode: MouseMode = .none,
-    resize_drag: ?struct { capture: ?layout.Drag, pending: ?layout.Point = null } = null,
+    resize_drag: ?struct { capture: ?layout.Drag, pending: ?layout.Point = null, preview: ?layout.Drop = null } = null,
+    move_label: [80]u8 = undefined,
     reflow_at: ?i64 = null,
     separator_click: ?struct { x: i32, y: i32, time: i64, repeated: bool } = null,
     selection_drag: ?struct { pane: ?*Pane } = null,
@@ -316,6 +317,7 @@ const App = struct {
     offset: [2]u16 = .{ 0, 0 },
     vx: vaxis.Vaxis,
     focused_border_color: vaxis.Color,
+    move_preview: @import("settings.zig").MovePreview,
     output: protocol.Queue = .{ .limit = 16 * 1024 * 1024 },
     keys: keyboard.Input,
     keyboard_flags: u5 = 5,
@@ -355,6 +357,7 @@ const App = struct {
         if (!self.confirm_session_close) self.cancelConfirmation(self.focused);
         const rgb = preferences.focused_border_color;
         self.focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } };
+        self.move_preview = preferences.move_preview;
         for (self.panes.items) |pane| if (pane.attached) |*state| {
             state.value.detach = preferences.keybindings.detach;
             pane.options_pending = true;
@@ -679,7 +682,9 @@ const App = struct {
                 if (self.visible(pane)) pane.render_cache.clearMoved(&self.vx.screen, pane.rect, self.offset);
             }
         }
-        for (self.panes.items) |pane| {
+        const moving = if (self.confirmation == null) self.movingPane() else null;
+        const preview = if (moving != null) self.resize_drag.?.preview else null;
+        for (self.panes.items, 0..) |pane, index| {
             if (!self.visible(pane)) continue;
             var title_buffer: [128]u8 = undefined;
             const title = try std.fmt.bufPrint(&title_buffer, " {d}: {s}{s} ", .{ pane.number, if (pane.directory_request != null or pane.starting != null) "starting" else if (pane.attached) |state| state.value.session else "shell", if (self.zoomed) " [zoom]" else "" });
@@ -687,10 +692,13 @@ const App = struct {
                 try pane.state.update(self.allocator, &pane.term);
                 pane.render_pending = false;
             }
+            pane.render_cache.setTint(self.previewTint(preview, index));
             try render.draw(self.allocator, &pane.render_cache, &self.vx.screen, &pane.term, &pane.state, pane.rect, self.offset, pane == self.focused, self.zoomed, self.focused_border_color, title, self.repaint);
         }
         if (self.confirmation) |confirmation| {
             try self.drawConfirmation(confirmation.pane);
+        } else if (moving) |source| {
+            try self.drawMove(source, preview);
         } else if (self.status) |text| for (text[0..@min(text.len, self.size.cols)], 0..) |_, col| self.vx.screen.writeCell(@intCast(col), self.size.rows - 1, .{ .char = .{ .grapheme = text[col..][0..1] }, .style = .{ .fg = .{ .index = 0 }, .bg = .{ .index = 3 } } });
         self.frame_writer.clearRetainingCapacity();
         try self.vx.render(&self.frame_writer.writer);
@@ -700,16 +708,47 @@ const App = struct {
         self.next_frame = try sys.monotonicMilliseconds() + frame_ms;
     }
 
+    fn movingPane(self: *App) ?*Pane {
+        const drag = self.resize_drag orelse return null;
+        const capture = drag.capture orelse return null;
+        return if (capture.kind == .corner) self.panes.items[capture.source.?] else null;
+    }
+
+    fn previewTint(self: *const App, preview: ?layout.Drop, index: usize) ?render.Tint {
+        const drop = preview orelse return null;
+        if (drop.target != index or self.move_preview.opacity == 0) return null;
+        return .{
+            .area = drop.previewArea(self.panes.items[index].rect) orelse return null,
+            .rgb = self.move_preview.target_color,
+            .opacity = self.move_preview.opacity,
+        };
+    }
+
+    fn drawMove(self: *App, source: *Pane, preview: ?layout.Drop) !void {
+        const screen = &self.vx.screen;
+        const colors = self.move_preview;
+        const drop = preview orelse return render.drawMove(&source.render_cache, screen, source.rect, self.offset, colors.source_color, " MOVE   Drag to another pane ", " MOVE ");
+        const target = self.panes.items[drop.target];
+        const source_label = if (drop.action == .swap)
+            try std.fmt.bufPrint(&self.move_label, " MOVE  {d} ↔ {d} ", .{ source.number, target.number })
+        else
+            try std.fmt.bufPrint(&self.move_label, " MOVE  {d} ", .{source.number});
+        const label: [2][]const u8 = switch (drop.action) {
+            .swap => .{ " ↔ Swap ", " ↔ " },
+            .left => .{ " ← Move left ", " ← Left " },
+            .right => .{ " → Move right ", " → Right " },
+            .above => .{ " ↑ Move above ", " ↑ Above " },
+            .below => .{ " ↓ Move below ", " ↓ Below " },
+            .blocked => .{ " NO ROOM ", " NO ROOM " },
+        };
+        const accent = if (drop.action == .blocked) colors.blocked_color else colors.target_color;
+        try render.drawMove(&source.render_cache, screen, source.rect, self.offset, colors.source_color, source_label, " MOVE ");
+        try render.drawMove(&target.render_cache, screen, target.rect, self.offset, accent, label[0], label[1]);
+    }
+
     fn drawConfirmation(self: *App, pane: *Pane) !void {
         const rgb = self.focused_border_color.rgb;
-        const background: vt.color.RGB = .{ .r = rgb[0], .g = rgb[1], .b = rgb[2] };
-        const black_contrast = background.contrast(.{ .r = 0, .g = 0, .b = 0 });
-        const white_contrast = background.contrast(.{ .r = 255, .g = 255, .b = 255 });
-        const style: vaxis.Style = .{
-            .fg = .{ .rgb = if (black_contrast >= white_contrast) .{ 0, 0, 0 } else .{ 255, 255, 255 } },
-            .bg = self.focused_border_color,
-            .bold = true,
-        };
+        const style = render.badgeStyle(.{ .r = rgb[0], .g = rgb[1], .b = rgb[2] });
         const cache = &pane.render_cache;
         render.drawTitle(&self.vx.screen, pane.rect, self.offset, cache.title[0..cache.title_len], style);
         self.vx.screen.cursor_vis = false;
@@ -739,6 +778,7 @@ const App = struct {
     fn finishDisplay(self: *App) !void {
         defer @import("client.zig").resetDisplay() catch {};
         if (self.panes.items.len == 0) return;
+        self.cancelResize();
         self.cancelConfirmation(self.focused);
         self.output.bytes.clearRetainingCapacity();
         self.output.offset = 0;
@@ -799,9 +839,12 @@ const App = struct {
 
     fn input(self: *App, result: keyboard.Input.Result) !void {
         if (result.event == null and result.action == null and result.bytes.len == 0) return;
-        if (result.event) |event| {
-            if (event == .mouse and self.mouse_enabled and self.confirmation == null and try self.continueResize(event.mouse)) return;
-        }
+        if (result.event) |event| switch (event) {
+            .mouse => |mouse| if (self.mouse_enabled and self.confirmation == null and try self.continueResize(mouse)) return,
+            // 拖动角落期间忽略 Esc 的按下、重复和松开，防止触发关闭窗格等快捷键。
+            .key_press, .key_release => |key| if (key.matchExact(vaxis.Key.escape, .{}) and self.movingPane() != null) return,
+            else => {},
+        };
         try self.flushResize();
         try self.finishReflow();
         const pane = self.focused;
@@ -937,9 +980,13 @@ const App = struct {
     fn cancelResize(self: *App) void {
         self.separator_click = null;
         if (self.resize_drag) |*drag| {
-            if (drag.capture == null) return;
-            self.geometry.rememberChanges();
+            const capture = drag.capture orelse return;
+            if (capture.kind == .corner) {
+                self.dirty = true;
+                self.next_frame = 0;
+            } else self.geometry.rememberChanges();
             drag.capture = null;
+            drag.pending = null;
             self.updateOffset();
         }
     }
@@ -949,6 +996,14 @@ const App = struct {
         const position = drag.pending orelse return;
         drag.pending = null;
         const capture = drag.capture orelse return;
+        if (capture.kind == .corner) {
+            const preview = self.geometry.dropAt(capture.source.?, position);
+            if (std.meta.eql(drag.preview, preview)) return;
+            drag.preview = preview;
+            self.dirty = true;
+            self.next_frame = 0;
+            return;
+        }
         self.geometry.dragTo(capture, position);
         try self.applyLayout(true);
     }
@@ -1007,15 +1062,19 @@ const App = struct {
             self.resize_drag = null;
             self.cancelSelection();
             self.selection_drag = null;
-            if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y })) |capture| {
+            if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y }, mouse.mods.alt)) |capture| {
                 // 鼠标按下和松开使用同一视口，结束拖动后再滚动到新焦点。
-                if (capture.outer()) try self.setFocus(self.panes.items[capture.source.?]);
-                const now = try sys.monotonicMilliseconds();
-                const repeated = if (previous) |click|
-                    @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
-                else
-                    false;
-                if (!capture.outer()) self.separator_click = .{ .x = x, .y = y, .time = now, .repeated = repeated };
+                if (capture.kind == .separator) {
+                    const now = try sys.monotonicMilliseconds();
+                    const repeated = if (previous) |click|
+                        @abs(x - click.x) + @abs(y - click.y) <= 1 and now - click.time <= 400
+                    else
+                        false;
+                    self.separator_click = .{ .x = x, .y = y, .time = now, .repeated = repeated };
+                } else {
+                    try self.setFocus(self.panes.items[capture.source.?]);
+                    if (capture.kind == .corner) self.dirty = true;
+                }
                 self.mouse_pane = null;
                 self.resize_drag = .{ .capture = capture };
                 return;
@@ -1225,7 +1284,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     const rgb = preferences.focused_border_color;
     var reload_listener = try reload.Listener.init(allocator);
     defer reload_listener.deinit(allocator);
-    var app: App = .{ .allocator = allocator, .io = io, .environ = environ, .executable = executable[0..length], .termios = undefined, .size = try sys.Size.get(0), .vx = try vaxis.init(io, allocator, &environment, .{}), .mouse_enabled = preferences.mouse_enabled, .confirm_session_close = preferences.confirm_session_close, .focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } }, .keys = .{ .bindings = preferences.keybindings, .workspace = true, .report_events = true }, .frame_writer = .init(allocator), .reload_listener = &reload_listener };
+    var app: App = .{
+        .allocator = allocator,
+        .io = io,
+        .environ = environ,
+        .executable = executable[0..length],
+        .termios = undefined,
+        .size = try sys.Size.get(0),
+        .vx = try vaxis.init(io, allocator, &environment, .{}),
+        .mouse_enabled = preferences.mouse_enabled,
+        .confirm_session_close = preferences.confirm_session_close,
+        .focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } },
+        .move_preview = preferences.move_preview,
+        .keys = .{ .bindings = preferences.keybindings, .workspace = true, .report_events = true },
+        .frame_writer = .init(allocator),
+        .reload_listener = &reload_listener,
+    };
     defer {
         var writer: std.Io.Writer.Allocating = .init(allocator);
         defer writer.deinit();
