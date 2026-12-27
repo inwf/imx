@@ -224,7 +224,65 @@ def test_corner_preview_tracks_target_and_swaps_on_release(sessions, corner):
     assert any("SOURCE-READY" in row[51:] for row in terminal.screen.display[:15])
 
 
-@pytest.mark.parametrize("cancel", ["escape", "escape-release", "return", "gap", "focus", "resize"])
+@pytest.mark.parametrize("close_on_escape", [False, True])
+def test_holding_escape_during_corner_drag_preserves_preview_and_application(sessions, close_on_escape):
+    if close_on_escape:
+        config = sessions.home / ".config/imx/config.toml"
+        config.write_text("[panes]\nmouse = true\n[keybindings]\nclose_pane = { key = 'Escape' }\n")
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    destination = sessions.path / "corner-input.bin"
+    terminal.child.sendline(shlex.join([sys.executable, str(ROOT / "tests/pane_app.py"), str(destination), "kitty"]))
+    terminal.wait(lambda: destination.exists() and "\x1b[=31u" in terminal.capture.getvalue())
+    pid = json.loads(destination.with_suffix(".json").read_text())["pid"]
+    drag(terminal, (100, 1), (25, 15), release=False)
+    terminal.visible("↔ Swap")
+    terminal.child.send("\x1b[27;1:1u")
+    time.sleep(0.5)
+    terminal.child.send("\x1b[27;1:2u\x1b[27;1:3u\x1b[13u")
+    terminal.wait(lambda: destination.stat().st_size > 0 or origin(terminal, 1) is None)
+    assert psutil.pid_exists(pid)
+    assert destination.read_bytes() == b"\x1b[13u"
+    assert "↔ Swap" in terminal.screen.display[-1]
+    terminal.child.send("\x1b[<32;75;15M\x1b[<0;75;15m")
+    terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌")
+    assert origin(terminal, 1) == (50, 0)
+    terminal.child.send("\x1b[27;1:1u")
+    if close_on_escape:
+        terminal.wait(lambda: origin(terminal, 1) is None and not psutil.pid_exists(pid))
+    else:
+        terminal.wait(lambda: destination.read_bytes() == b"\x1b[13u\x1b[27u")
+
+
+def test_move_preview_uses_current_colors_after_terminal_reset(sessions):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    colors = r"\033]10;rgb:ff/00/00\007\033]11;rgb:00/00/ff\007"
+    for marker, changes, background, preview, inverse in [
+        ("A", "", "default", "403218", "fff1d7"),
+        ("B", colors, "0000ff", "4032d7", "ff3218"),
+        ("C", r"\033]110\007\033]111\007", "default", "403218", "fff1d7"),
+        ("D", colors, "0000ff", "4032d7", "ff3218"),
+        ("E", r"\033]111\007", "default", "403218", "ff3218"),
+        ("F", r"\033]110\007", "default", "403218", "fff1d7"),
+    ]:
+        terminal.child.sendline(rf"printf '{changes}\033[2J\033[16;25H\033[7m{marker}\033[0m\033[H'")
+        terminal.wait(lambda: terminal.screen.buffer[16][75].data == marker)
+        assert terminal.screen.buffer[15][75].bg == background
+        drag(terminal, (1, 1), (75, 15), release=False)
+        terminal.visible("↔ Swap")
+        assert terminal.screen.buffer[15][75].bg == preview
+        assert terminal.screen.buffer[16][75].reverse
+        assert terminal.screen.buffer[16][75].fg == inverse
+        terminal.child.send("\x1b[<0;1;1m")
+        terminal.wait(lambda: terminal.screen.buffer[0][50].data == "┌" and not terminal.screen.cursor.hidden)
+        assert terminal.screen.buffer[15][75].bg == background
+        terminal.focus(1)
+
+
+@pytest.mark.parametrize("cancel", ["return", "gap", "focus", "resize"])
 def test_cancel_corner_drag_keeps_layout_and_clears_preview(sessions, cancel):
     config = sessions.home / ".config/imx/config.toml"
     config.write_text("[panes]\nmouse = true\nhorizontal_gap = 4\n")
@@ -235,12 +293,7 @@ def test_cancel_corner_drag_keeps_layout_and_clears_preview(sessions, cancel):
     terminal.visible("MOVE  1 ↔ 0")
     assert terminal.screen.buffer[8][24].bg == "403218"
     end = (24, 8)
-    if cancel == "escape":
-        terminal.child.send("\x1b")
-        terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌")
-    elif cancel == "escape-release":
-        terminal.child.send("\x1b\x1b[<0;24;8m")
-    elif cancel == "focus":
+    if cancel == "focus":
         terminal.focus(0)
     elif cancel == "resize":
         terminal.screen.resize(lines=32, columns=100)
@@ -252,8 +305,7 @@ def test_cancel_corner_drag_keeps_layout_and_clears_preview(sessions, cancel):
         terminal.visible("Drag to another pane")
         assert terminal.screen.buffer[0][0].data == "┌"
         assert terminal.screen.buffer[8][24].bg == "default"
-    if cancel != "escape-release":
-        terminal.child.send(f"\x1b[<0;{end[0]};{end[1]}m")
+    terminal.child.send(f"\x1b[<0;{end[0]};{end[1]}m")
     terminal.wait(lambda: not terminal.screen.cursor.hidden and terminal.screen.buffer[0][0].data == "┌")
     terminal.command("stty size", "after-cancel", "30 46\n" if cancel == "resize" else "28 46\n")
     assert origin(terminal, 0) == (0, 0)
@@ -316,7 +368,7 @@ def test_move_corner_to_split_target(sessions, drop, side, expected):
     terminal.visible("1: shell")
     terminal.child.sendline("original_pid=$$")
     drag(terminal, (100, 1), drop, release=False)
-    terminal.wait(lambda: side in terminal.screen.display[29][:50] and "MOVE  1   Esc cancel" in terminal.screen.display[29][50:])
+    terminal.wait(lambda: side in terminal.screen.display[29][:50] and "MOVE  1 " in terminal.screen.display[29][50:])
     assert origin(terminal, 1) == (50, 0)
     terminal.child.send(f"\x1b[<0;{drop[0]};{drop[1]}m")
     terminal.wait(lambda: {n: origin(terminal, n) for n in expected} == expected)
@@ -349,7 +401,7 @@ def test_corner_preview_follows_each_edge_and_restores_the_previous_area(session
             for col in range(1, 49):
                 expected = "403218" if col in columns and row in rows else "default"
                 assert terminal.screen.buffer[row][col].bg == expected, (label, col, row)
-    terminal.child.send("\x1b\x1b[<0;25;1m")
+    terminal.child.send("\x1b[<0;100;1m")
     terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌" and not terminal.screen.cursor.hidden)
     assert all(terminal.screen.buffer[row][col].bg == "default" for row in range(1, 29) for col in range(1, 49))
     assert origin(terminal, 1) == (50, 0)

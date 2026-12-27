@@ -189,7 +189,7 @@ Drag **any corner** to move a pane. A teal double border marks the original pane
 - Over the content or a corner, the whole pane lights up and `↔ Swap` appears. Release to exchange positions.
 - Over a straight edge, the corresponding half lights up. The label shows `← Move left`, `→ Move right`, `↑ Move above`, or `↓ Move below`. Release to split the available space equally. A red `NO ROOM` warning means the layout will stay as it is.
 
-Press **Esc** or release over the original pane or a gap to cancel. Each pane keeps its number, shell, session, and history.
+To cancel, drag back to the original pane or into a gap and release the mouse button. Each pane keeps its number, shell, session, and history.
 
 Double-click either edge of a separator or the gap between its edges to equalize the two panes next to the pointer. With three panes measuring 60, 30, and 30 columns, double-clicking the first separator gives widths of 45, 45, and 30. A horizontal separator equalizes heights. Panes sharing the same separator move with it, subject to their minimum sizes.
 

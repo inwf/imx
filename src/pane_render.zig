@@ -93,7 +93,7 @@ pub const Tint = struct {
         return @intCast((@as(u16, base) * (100 - self.opacity) + @as(u16, accent) * self.opacity + 50) / 100);
     }
 
-    fn paintRow(self: Tint, screen: *vaxis.Screen, offset: [2]u16, y: usize, colors: *const vt.RenderState.Colors) void {
+    fn paintRow(self: Tint, screen: *vaxis.Screen, offset: [2]u16, y: usize, palette: *const vt.color.Palette) void {
         if (y < self.area.y or y >= self.area.y + self.area.height or y < offset[1] or y - offset[1] >= screen.height) return;
         const start = (y - offset[1]) * screen.width;
         const left = @min(screen.width, self.area.x -| offset[0]);
@@ -102,8 +102,9 @@ pub const Tint = struct {
             // 反色字符的前景色实际显示在背景上。
             const bg = if (cell.style.reverse) &cell.style.fg else &cell.style.bg;
             const base: vt.color.RGB = switch (bg.*) {
-                .default => if (cell.style.reverse) colors.foreground else colors.background,
-                .index => |index| colors.palette[index],
+                // 程序指定的前景色和背景色已写入单元格。恢复默认颜色后使用终端初始值。
+                .default => if (cell.style.reverse) vt.RenderState.empty.colors.foreground else vt.RenderState.empty.colors.background,
+                .index => |index| palette[index],
                 .rgb => |rgb| .{ .r = rgb[0], .g = rgb[1], .b = rgb[2] },
             };
             bg.* = .{ .rgb = .{ self.blend(base.r, self.rgb.r), self.blend(base.g, self.rgb.g), self.blend(base.b, self.rgb.b) } };
@@ -342,7 +343,7 @@ pub fn draw(allocator: std.mem.Allocator, cache: *Cache, screen: *vaxis.Screen, 
             };
             put(screen, sx, sy, value);
         }
-        if (cache.tint) |tint| tint.paintRow(screen, offset, rect.y + 1 + y, &state.colors);
+        if (cache.tint) |tint| tint.paintRow(screen, offset, rect.y + 1 + y, &state.colors.palette);
         row.id = id;
     }
     cache.columns = state.cols;

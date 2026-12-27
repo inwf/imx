@@ -108,7 +108,7 @@ def test_reload_move_preview_colors_and_opacity(sessions, mouse_mode):
     assert terminal.screen.buffer[0][50].fg == "54e1ce"
     assert terminal.screen.buffer[0][0].fg == "1040ae"
     assert terminal.screen.buffer[15][24].bg == "1040ae"
-    terminal.child.send("\x1b\x1b[<0;25;15m")
+    terminal.child.send("\x1b[<0;100;1m")
     terminal.wait(lambda: not terminal.screen.cursor.hidden)
 
     path.write_text(custom + "move_preview_opacity = 0\n")

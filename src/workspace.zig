@@ -727,12 +727,12 @@ const App = struct {
     fn drawMove(self: *App, source: *Pane, preview: ?layout.Drop) !void {
         const screen = &self.vx.screen;
         const colors = self.move_preview;
-        const drop = preview orelse return render.drawMove(&source.render_cache, screen, source.rect, self.offset, colors.source_color, " MOVE   Drag to another pane   Esc cancel ", " MOVE ");
+        const drop = preview orelse return render.drawMove(&source.render_cache, screen, source.rect, self.offset, colors.source_color, " MOVE   Drag to another pane ", " MOVE ");
         const target = self.panes.items[drop.target];
         const source_label = if (drop.action == .swap)
-            try std.fmt.bufPrint(&self.move_label, " MOVE  {d} ↔ {d}   Esc cancel ", .{ source.number, target.number })
+            try std.fmt.bufPrint(&self.move_label, " MOVE  {d} ↔ {d} ", .{ source.number, target.number })
         else
-            try std.fmt.bufPrint(&self.move_label, " MOVE  {d}   Esc cancel ", .{source.number});
+            try std.fmt.bufPrint(&self.move_label, " MOVE  {d} ", .{source.number});
         const label: [2][]const u8 = switch (drop.action) {
             .swap => .{ " ↔ Swap ", " ↔ " },
             .left => .{ " ← Move left ", " ← Left " },
@@ -839,13 +839,12 @@ const App = struct {
 
     fn input(self: *App, result: keyboard.Input.Result) !void {
         if (result.event == null and result.action == null and result.bytes.len == 0) return;
-        if (result.event) |event| {
-            if (event == .mouse and self.mouse_enabled and self.confirmation == null and try self.continueResize(event.mouse)) return;
-            if (event == .key_press and event.key_press.matchExact(vaxis.Key.escape, .{}) and self.movingPane() != null) {
-                self.cancelResize();
-                return;
-            }
-        }
+        if (result.event) |event| switch (event) {
+            .mouse => |mouse| if (self.mouse_enabled and self.confirmation == null and try self.continueResize(mouse)) return,
+            // 拖动角落期间忽略 Esc 的按下、重复和松开，防止触发关闭窗格等快捷键。
+            .key_press, .key_release => |key| if (key.matchExact(vaxis.Key.escape, .{}) and self.movingPane() != null) return,
+            else => {},
+        };
         try self.flushResize();
         try self.finishReflow();
         const pane = self.focused;
