@@ -144,9 +144,19 @@ def test_session_exit_returns_to_top_of_its_pane(sessions, shell, action, number
         left, top = origin(terminal, number)
         return terminal.screen.cursor.x - left - 1, terminal.screen.cursor.y - top - 1
 
+    def prompt_ready():
+        lines = contents(1)
+        if terminal.screen.cursor.hidden or not lines[0].strip():
+            return False
+        # Fish 清屏时会先将光标移到左上角，再移到提示符末尾。
+        x, y = cursor(1)
+        end = y * (width - 2) + x
+        text = "".join(lines)
+        return text[:end].endswith("> ") or (x == width - 3 and text[:end + 1].endswith("> "))
+
     terminal.wait(lambda: "> " in "".join(contents(1)))
     terminal.child.send("\x0c")
-    terminal.wait(lambda: contents(1)[0].strip() and "> " in "".join(contents(1)))
+    terminal.wait(prompt_ready)
     expected_contents = contents(1)
     expected_cursor = cursor(1)
     if number == 1:

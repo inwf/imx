@@ -18,7 +18,7 @@ class PaneTerminal:
         self.child = child if child is not None else sessions.spawn(name, initialize=initialize, rows=30, cols=100)
         if child is None and not initialize:
             self.child.sendline("printf '\\nPANE_%s\\n' READY")
-            self.child.expect_exact("PANE_READY")
+            self.child.expect_screen("PANE_READY")
         self.capture = io.StringIO()
         self.child.logfile_read = self.capture
         rows, cols = self.child.getwinsize()
