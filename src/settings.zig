@@ -39,7 +39,7 @@ const Context = struct {
 
 pub const MovePreview = struct {
     source_color: vt.color.RGB = .{ .r = 0x54, .g = 0xe1, .b = 0xce },
-    target_color: vt.color.RGB = .{ .r = 0xff, .g = 0xc8, .b = 0x60 },
+    target_color: vt.color.RGB = .{ .r = 0x96, .g = 0x9c, .b = 0xd5 },
     blocked_color: vt.color.RGB = .{ .r = 0xff, .g = 0x89, .b = 0x87 },
     opacity: u8 = 25,
 };

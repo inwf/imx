@@ -202,10 +202,10 @@ def test_corner_preview_tracks_target_and_swaps_on_release(sessions, corner):
     assert terminal.screen.buffer[15][0].data == "╔"
     assert terminal.screen.buffer[15][0].fg == "54e1ce"
     assert terminal.screen.buffer[0][50].data == "╔"
-    assert terminal.screen.buffer[0][50].fg == "ffc860"
-    assert terminal.screen.buffer[0][53].bg == "ffc860"
-    assert terminal.screen.buffer[1][51].bg == "403218"
-    assert terminal.screen.buffer[13][98].bg == "403218"
+    assert terminal.screen.buffer[0][50].fg == "969cd5"
+    assert terminal.screen.buffer[0][53].bg == "969cd5"
+    assert terminal.screen.buffer[1][51].bg == "262735"
+    assert terminal.screen.buffer[13][98].bg == "262735"
     assert terminal.screen.buffer[28][48].bg == "default"
     assert terminal.screen.cursor.hidden
     terminal.child.send("\x1b[<32;75;22M")
@@ -213,7 +213,7 @@ def test_corner_preview_tracks_target_and_swaps_on_release(sessions, corner):
     assert terminal.screen.buffer[0][50].data == "┌"
     assert terminal.screen.buffer[0][53].bg == "default"
     assert terminal.screen.buffer[13][98].bg == "default"
-    assert terminal.screen.buffer[28][98].bg == "403218"
+    assert terminal.screen.buffer[28][98].bg == "262735"
     terminal.child.send("\x1b[<0;75;7m")
     terminal.wait(lambda: origin(terminal, 1) == (50, 0) and origin(terminal, 3) == (0, 15))
     terminal.focused(1)
@@ -261,12 +261,12 @@ def test_move_preview_uses_current_colors_after_terminal_reset(sessions):
     terminal.visible("1: shell")
     colors = r"\033]10;rgb:ff/00/00\007\033]11;rgb:00/00/ff\007"
     for marker, changes, background, preview, inverse in [
-        ("A", "", "default", "403218", "fff1d7"),
-        ("B", colors, "0000ff", "4032d7", "ff3218"),
-        ("C", r"\033]110\007\033]111\007", "default", "403218", "fff1d7"),
-        ("D", colors, "0000ff", "4032d7", "ff3218"),
-        ("E", r"\033]111\007", "default", "403218", "ff3218"),
-        ("F", r"\033]110\007", "default", "403218", "fff1d7"),
+        ("A", "", "default", "262735", "e5e6f5"),
+        ("B", colors, "0000ff", "2627f5", "e52735"),
+        ("C", r"\033]110\007\033]111\007", "default", "262735", "e5e6f5"),
+        ("D", colors, "0000ff", "2627f5", "e52735"),
+        ("E", r"\033]111\007", "default", "262735", "e52735"),
+        ("F", r"\033]110\007", "default", "262735", "e5e6f5"),
     ]:
         terminal.child.sendline(rf"printf '{changes}\033[2J\033[16;25H\033[7m{marker}\033[0m\033[H'")
         terminal.wait(lambda: terminal.screen.buffer[16][75].data == marker)
@@ -291,7 +291,7 @@ def test_cancel_corner_drag_keeps_layout_and_clears_preview(sessions, cancel):
     terminal.visible("1: shell")
     drag(terminal, (53, 30), (24, 8), release=False)
     terminal.visible("MOVE  1 ↔ 0")
-    assert terminal.screen.buffer[8][24].bg == "403218"
+    assert terminal.screen.buffer[8][24].bg == "262735"
     end = (24, 8)
     if cancel == "focus":
         terminal.focus(0)
@@ -356,24 +356,28 @@ def test_crossing_follows_drag_direction_and_double_click_is_local(sessions, pri
     assert origin(terminal, upper_right) == (60, 0)
 
 
-@pytest.mark.parametrize("drop,side,expected", [
-    ((25, 1), "↑ Move above", {0: (0, 15), 1: (0, 0)}),
-    ((25, 30), "↓ Move below", {0: (0, 0), 1: (0, 15)}),
-    ((1, 15), "← Move left", {0: (50, 0), 1: (0, 0)}),
-    ((50, 15), "→ Move right", {0: (0, 0), 1: (50, 0)}),
+@pytest.mark.parametrize("start,drop,side,expected", [
+    ((100, 1), (25, 1), "↑ Move above", {0: (0, 15), 1: (0, 0)}),
+    ((100, 1), (25, 30), "↓ Move below", {0: (0, 0), 1: (0, 15)}),
+    ((100, 1), (1, 15), "← Move left", {0: (50, 0), 1: (0, 0)}),
+    ((100, 1), (50, 15), "→ Move right", {0: (0, 0), 1: (50, 0)}),
+    ((53, 1), (25, 3), "↑ Move above", {0: (0, 15), 1: (0, 0)}),
+    ((100, 2), (25, 28), "↓ Move below", {0: (0, 0), 1: (0, 15)}),
+    ((51, 29), (5, 15), "← Move left", {0: (50, 0), 1: (0, 0)}),
+    ((98, 30), (46, 15), "→ Move right", {0: (0, 0), 1: (50, 0)}),
 ])
-def test_move_corner_to_split_target(sessions, drop, side, expected):
+def test_move_corner_to_split_target(sessions, start, drop, side, expected):
     terminal = PaneTerminal(sessions)
     terminal.split()
     terminal.visible("1: shell")
     terminal.child.sendline("original_pid=$$")
-    drag(terminal, (100, 1), drop, release=False)
+    drag(terminal, start, drop, release=False)
     terminal.wait(lambda: side in terminal.screen.display[29][:50] and "MOVE  1 " in terminal.screen.display[29][50:])
     assert origin(terminal, 1) == (50, 0)
     terminal.child.send(f"\x1b[<0;{drop[0]};{drop[1]}m")
     terminal.wait(lambda: {n: origin(terminal, n) for n in expected} == expected)
     terminal.focused(1)
-    size = "13 98\n" if drop[1] in (1, 30) else "28 48\n"
+    size = "13 98\n" if expected[0][0] == expected[1][0] else "28 48\n"
     terminal.command('test "$original_pid" = "$$" && stty size', "moved-size", size)
     assert terminal.screen.buffer[7][12].bg == "default"
     assert terminal.screen.buffer[22][36].bg == "default"
@@ -394,12 +398,16 @@ def test_corner_preview_follows_each_edge_and_restores_the_previous_area(session
         (25, 15, "↔ Swap", range(1, 49), range(1, 29)),
         (1, 15, "← Move left", range(1, 25), range(1, 29)),
         (25, 1, "↑ Move above", range(1, 49), range(1, 15)),
+        (45, 27, "↔ Swap", range(1, 49), range(1, 29)),
+        (49, 29, "→ Move right", range(25, 49), range(1, 29)),
+        (48, 29, "↓ Move below", range(1, 49), range(15, 29)),
+        (50, 30, "↔ Swap", range(1, 49), range(1, 29)),
     ]:
         terminal.child.send(f"\x1b[<32;{x};{y}M")
         terminal.visible(label)
         for row in range(1, 29):
             for col in range(1, 49):
-                expected = "403218" if col in columns and row in rows else "default"
+                expected = "262735" if col in columns and row in rows else "default"
                 assert terminal.screen.buffer[row][col].bg == expected, (label, col, row)
     terminal.child.send("\x1b[<0;100;1m")
     terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌" and not terminal.screen.cursor.hidden)
