@@ -20,7 +20,7 @@ DEFAULT_SETTINGS = {
     "completion": {"enabled": True},
     "panes": {
         "mouse": False, "confirm_session_close": True, "focused_border_color": "#969CD5",
-        "move_source_color": "#54E1CE", "move_target_color": "#FFC860",
+        "move_source_color": "#54E1CE", "move_target_color": "#969CD5",
         "move_blocked_color": "#FF8987", "move_preview_opacity": 25,
     },
 }

@@ -202,10 +202,10 @@ def test_corner_preview_tracks_target_and_swaps_on_release(sessions, corner):
     assert terminal.screen.buffer[15][0].data == "╔"
     assert terminal.screen.buffer[15][0].fg == "54e1ce"
     assert terminal.screen.buffer[0][50].data == "╔"
-    assert terminal.screen.buffer[0][50].fg == "ffc860"
-    assert terminal.screen.buffer[0][53].bg == "ffc860"
-    assert terminal.screen.buffer[1][51].bg == "403218"
-    assert terminal.screen.buffer[13][98].bg == "403218"
+    assert terminal.screen.buffer[0][50].fg == "969cd5"
+    assert terminal.screen.buffer[0][53].bg == "969cd5"
+    assert terminal.screen.buffer[1][51].bg == "262735"
+    assert terminal.screen.buffer[13][98].bg == "262735"
     assert terminal.screen.buffer[28][48].bg == "default"
     assert terminal.screen.cursor.hidden
     terminal.child.send("\x1b[<32;75;22M")
@@ -213,7 +213,7 @@ def test_corner_preview_tracks_target_and_swaps_on_release(sessions, corner):
     assert terminal.screen.buffer[0][50].data == "┌"
     assert terminal.screen.buffer[0][53].bg == "default"
     assert terminal.screen.buffer[13][98].bg == "default"
-    assert terminal.screen.buffer[28][98].bg == "403218"
+    assert terminal.screen.buffer[28][98].bg == "262735"
     terminal.child.send("\x1b[<0;75;7m")
     terminal.wait(lambda: origin(terminal, 1) == (50, 0) and origin(terminal, 3) == (0, 15))
     terminal.focused(1)
@@ -261,12 +261,12 @@ def test_move_preview_uses_current_colors_after_terminal_reset(sessions):
     terminal.visible("1: shell")
     colors = r"\033]10;rgb:ff/00/00\007\033]11;rgb:00/00/ff\007"
     for marker, changes, background, preview, inverse in [
-        ("A", "", "default", "403218", "fff1d7"),
-        ("B", colors, "0000ff", "4032d7", "ff3218"),
-        ("C", r"\033]110\007\033]111\007", "default", "403218", "fff1d7"),
-        ("D", colors, "0000ff", "4032d7", "ff3218"),
-        ("E", r"\033]111\007", "default", "403218", "ff3218"),
-        ("F", r"\033]110\007", "default", "403218", "fff1d7"),
+        ("A", "", "default", "262735", "e5e6f5"),
+        ("B", colors, "0000ff", "2627f5", "e52735"),
+        ("C", r"\033]110\007\033]111\007", "default", "262735", "e5e6f5"),
+        ("D", colors, "0000ff", "2627f5", "e52735"),
+        ("E", r"\033]111\007", "default", "262735", "e52735"),
+        ("F", r"\033]110\007", "default", "262735", "e5e6f5"),
     ]:
         terminal.child.sendline(rf"printf '{changes}\033[2J\033[16;25H\033[7m{marker}\033[0m\033[H'")
         terminal.wait(lambda: terminal.screen.buffer[16][75].data == marker)
@@ -291,7 +291,7 @@ def test_cancel_corner_drag_keeps_layout_and_clears_preview(sessions, cancel):
     terminal.visible("1: shell")
     drag(terminal, (53, 30), (24, 8), release=False)
     terminal.visible("MOVE  1 ↔ 0")
-    assert terminal.screen.buffer[8][24].bg == "403218"
+    assert terminal.screen.buffer[8][24].bg == "262735"
     end = (24, 8)
     if cancel == "focus":
         terminal.focus(0)
@@ -399,7 +399,7 @@ def test_corner_preview_follows_each_edge_and_restores_the_previous_area(session
         terminal.visible(label)
         for row in range(1, 29):
             for col in range(1, 49):
-                expected = "403218" if col in columns and row in rows else "default"
+                expected = "262735" if col in columns and row in rows else "default"
                 assert terminal.screen.buffer[row][col].bg == expected, (label, col, row)
     terminal.child.send("\x1b[<0;100;1m")
     terminal.wait(lambda: terminal.screen.buffer[0][0].data == "┌" and not terminal.screen.cursor.hidden)

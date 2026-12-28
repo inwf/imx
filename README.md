@@ -184,7 +184,7 @@ With mouse mode enabled, drag a straight edge of a separator or the gap between 
 - In a two-by-two grid, drag the lower half of the vertical separator to widen the bottom-left pane independently of the top row. Hold **Alt** and drag the intersection horizontally to adjust both rows, or vertically to adjust both columns. Your terminal must forward Alt+drag to imx.
 - To extend a corner pane along a whole side of the window, pull its inner border all the way to the opposite window edge. For example, pull the top border of the bottom-left pane to the top of the window to fill the left side.
 
-Drag **any corner** to move a pane. A teal double border marks the original pane. The gold preview follows the pointer in the target pane.
+Drag **any corner** to move a pane. A teal double border marks the original pane. The highlighted area in the target pane follows the pointer and defaults to lavender blue.
 
 - Over the content or a corner, the whole pane lights up and `↔ Swap` appears. Release to exchange positions.
 - Over a straight edge, the corresponding half lights up. The label shows `← Move left`, `→ Move right`, `↑ Move above`, or `↓ Move below`. Release to split the available space equally. A red `NO ROOM` warning means the layout will stay as it is.
@@ -230,7 +230,7 @@ mouse = false
 confirm_session_close = true
 focused_border_color = "#969CD5"
 move_source_color = "#54E1CE"
-move_target_color = "#FFC860"
+move_target_color = "#969CD5"
 move_blocked_color = "#FF8987"
 move_preview_opacity = 25
 ```
