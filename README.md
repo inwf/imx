@@ -179,15 +179,15 @@ Press **Alt+Z** to temporarily zoom the focused pane to fill the interface; a do
 
 Mouse mode defaults to off (`panes.mouse = false`). At ordinary shell prompts, drag to make a native terminal selection and use the terminal's copy shortcut, such as Command+C in iTerm2. Native selections may span multiple panes. Set `panes.mouse = true` to enable clicking to focus panes, scrolling pane history, dragging separators, and selecting text within a pane. Run `imx reload` in the current interface to apply changes. Applications that request mouse input still receive it; with mouse mode off, only the focused pane receives mouse events. In iTerm2, Option+drag makes a native selection while an application is using the mouse.
 
-With mouse mode enabled, drag a straight edge of a separator or the gap between its borders to resize panes. The gesture stays on that separator even if the pointer moves past its endpoint. Programs receive their updated terminal dimensions while you drag. The current layout determines which edges move, regardless of split order.
+With mouse mode enabled, drag a separator border away from the corners or the gap between its borders to resize panes. The gesture stays on that separator even if the pointer moves past its endpoint. Programs receive their updated terminal dimensions while you drag. The current layout determines which edges move, regardless of split order.
 
 - In a two-by-two grid, drag the lower half of the vertical separator to widen the bottom-left pane independently of the top row. Hold **Alt** and drag the intersection horizontally to adjust both rows, or vertically to adjust both columns. Your terminal must forward Alt+drag to imx.
 - To extend a corner pane along a whole side of the window, pull its inner border all the way to the opposite window edge. For example, pull the top border of the bottom-left pane to the top of the window to fill the left side.
 
-Drag **any corner** to move a pane. A teal double border marks the original pane. The highlighted area in the target pane follows the pointer and defaults to lavender blue.
+Drag **any corner** to move a pane. You can start on the corner itself, up to two columns along the horizontal border, or one row along the vertical border. A teal double border marks the original pane. The highlighted area in the target pane follows the pointer and defaults to lavender blue.
 
-- Over the content or a corner, the whole pane lights up and `↔ Swap` appears. Release to exchange positions.
-- Over a straight edge, the corresponding half lights up. The label shows `← Move left`, `→ Move right`, `↑ Move above`, or `↓ Move below`. Release to split the available space equally. A red `NO ROOM` warning means the layout will stay as it is.
+- In the center of the target pane or exactly on a corner, the whole pane lights up and `↔ Swap` appears. Release to exchange positions.
+- Near an edge, the corresponding half lights up. In a 50-column, 15-row pane, each side covers five columns and the top and bottom each cover two rows, including the borders. The label shows `← Move left`, `→ Move right`, `↑ Move above`, or `↓ Move below`. Release to split the available space equally. A red `NO ROOM` warning means the layout will stay as it is.
 
 To cancel, drag back to the original pane or into a gap and release the mouse button. Each pane keeps its number, shell, session, and history.
 
