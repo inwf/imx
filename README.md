@@ -132,7 +132,11 @@ The default build produces a static executable using musl and writes the complet
 
 </details>
 
-### 2. Start a session
+### 2. Open a pane or start a session
+
+Run `imx` in an interactive terminal to open a bordered shell pane in the current directory. Press **Alt+D** to split left and right or **Alt+Shift+D** to split top and bottom. This starts a plain shell with your current environment. Closing the pane ends its programs.
+
+To keep a program running after you disconnect, start a named session from the outer terminal or from a plain shell pane.
 
 ```bash
 imx attach dev
@@ -169,7 +173,11 @@ Directories are queried when the session list opens or changes. Selecting a sess
 
 ### 4. Split panes
 
-`imx attach <name>` opens a bordered pane with its number and session name in the title. Press **Alt+D** to split the focused pane left and right, or **Alt+Shift+D** to split it top and bottom. Alt corresponds to Option on macOS. Each new pane starts a plain shell in the focused pane's current directory. Run `imx attach <name>` there to connect to another session. A highlighted border marks the focused pane. Detaching the only initial pane returns to the outer terminal; with multiple panes, detaching returns that pane to its plain shell.
+`imx` opens a pane titled `0: shell`. Running `imx` again inside any pane lists sessions, just like `imx ls`. The list includes named sessions only.
+
+Press **Alt+D** to split the focused pane left and right, or **Alt+Shift+D** to split it top and bottom. Alt corresponds to Option on macOS. Each new pane starts a plain shell in the focused pane's current directory. A highlighted border marks the focused pane.
+
+Run `imx attach <name>` in a plain shell pane to connect to a session. Its name appears in the title. Detaching returns you to that shell. If you started the interface with `imx attach <name>` and the initial pane is the only pane, detaching returns you to the outer terminal.
 
 A new pane shows `starting` while its directory is queried and its shell starts. Other panes remain usable, and typed input is queued for the new shell. Startup has a two-second deadline; a failure closes the new pane and displays the reason. Alt+W also cancels a pending pane.
 
@@ -274,9 +282,10 @@ The interactive client manages a PTY and a terminal model for each pane. libvaxi
 
 | Command                     | Purpose                                                      |
 | --------------------------- | ------------------------------------------------------------ |
+| `imx`                       | Open a plain shell pane. Inside imx or with input or output redirected, list sessions. |
 | `imx attach dev`            | Create or attach to `dev`; inside a session, switch the current terminal to `dev` |
 | `imx read dev`              | Observe existing `dev` with local history browsing; preserve program input and size |
-| `imx list`, `imx ls`, `imx` | List all sessions                                            |
+| `imx list`, `imx ls`        | List all sessions                                            |
 | `imx select`               | Interactively choose a session with a live preview           |
 | `imx cat dev`               | Print retained history and the active screen as text         |
 | `imx detach`                | Run inside a session to detach all of its connections        |

@@ -47,6 +47,25 @@ def test_attach_directory_environment_and_aliases(sessions):
     assert sessions.sessions()[0]["CLIENTS"] == "1"
 
 
+def test_outer_terminal_lists_sessions_for_explicit_commands_and_redirects(sessions):
+    sessions.spawn("dev")
+    listing = sessions.run("ls").stdout
+    outer = ScreenProcess("/bin/bash", ["--noprofile", "--norc"], env=sessions.environment,
+                          cwd=str(sessions.path), dimensions=(24, 180), encoding="utf-8", timeout=10)
+    sessions.clients.append(outer)
+    outer.delaybeforesend = 0
+    outer.expect_prompt()
+    outer.sendline("stty -echo; PS1='IMX_PROMPT> '")
+    outer.expect_prompt("IMX_PROMPT> ")
+    for command in ("imx ls", "imx list", "imx </dev/null"):
+        output = sessions.command(outer, f"printf '\\033[2J\\033[H'; {command}")
+        header, row = output.splitlines()[:2]
+        assert header.split() == ["NAME", "PID", "CLIENTS", "CREATED", "STATUS", "DIRECTORY"]
+        assert row.split() == listing.splitlines()[1].split()
+    sessions.command(outer, "imx > redirected")
+    assert (sessions.path / "redirected").read_text() == listing
+
+
 @pytest.mark.parametrize("hours", [0, 14, -12])
 def test_session_creation_time(sessions, hours):
     sessions.environment["TZ"] = f"UTC{-hours:+d}"

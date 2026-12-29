@@ -13,6 +13,7 @@ const completion = @import("completion.zig");
 const sessions = @import("sessions.zig");
 const cli = @import("cli.zig");
 const identity = @import("session_identity.zig");
+const pane = @import("pane_context.zig");
 const version = @import("build_options").version;
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -35,8 +36,7 @@ fn execute(init: std.process.Init.Minimal) !void {
     var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing, .environ = init.environ });
     defer threaded.deinit();
     const io = threaded.io();
-    const command = if (args.len > 1) args[1] else "list";
-    if (std.mem.eql(u8, command, "__complete")) {
+    if (args.len > 1 and std.mem.eql(u8, args[1], "__complete")) {
         if (args.len != 4) return error.InvalidArguments;
         return completion.run(allocator, io, args[2], args[3]);
     }
@@ -79,9 +79,12 @@ fn execute(init: std.process.Init.Minimal) !void {
     var records = try registry.Registry.init(allocator, io, false);
     defer records.deinit();
     if (preferences.file_missing) preferences = try settings.load(allocator, io, .{ .create_default = true });
-    if (tag == .attach and source == null and config.env(@import("pane_context.zig").variable) == null) {
+    // 普通窗格和命名会话使用不同的环境变量。两者内部以及管道中都保留会话列表。
+    const plain_shell = args.len == 1 and sys.c.isatty(0) != 0 and sys.c.isatty(1) != 0 and
+        config.env(identity.variable) == null and config.env("IMX_SESSION") == null and config.env(pane.workspace_variable) == null;
+    if ((plain_shell or (tag == .attach and source == null)) and config.env(pane.variable) == null) {
         try records.unlock();
-        return @import("workspace.zig").run(allocator, io, init.environ, name, preferences, read_only);
+        return @import("workspace.zig").run(allocator, io, init.environ, if (plain_shell) null else name, preferences, read_only);
     }
     if (tag == .attach and !read_only) {
         try records.lockIntegration();
