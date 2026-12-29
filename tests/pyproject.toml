@@ -4,7 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "pytest>=8", "pexpect>=4.9", "psutil>=6", "pyte>=0.8", "pyelftools>=0.32",
-    "markdown-it-py>=3", "beautifulsoup4>=4.12",
+    "markdown-it-py>=3", "beautifulsoup4>=4.12", "bashlex>=0.18",
 ]
 
 [tool.uv]
