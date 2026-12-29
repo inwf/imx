@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.24.0 (2026-12-29)
+
+### Added
+
+- Run `imx` in an interactive terminal to open a bordered shell pane in the current directory. Press **Alt+D** to split left and right or **Alt+Shift+D** to split top and bottom. Use `imx attach dev` in a pane to start or join a named session that keeps running after you detach.
+
+### Changed
+
+- Inside a pane or session, or when standard input or output is redirected, `imx` still prints the same six-column session list as `imx ls`. Use `imx ls` or `imx list` from any terminal to list named sessions. Plain shell panes stay out of the list.
+- With `panes.mouse = true`, you can start moving a pane up to two columns along a horizontal border or one row along a vertical border from any corner. Drop near an edge to place the pane on that side. The drop areas scale with the target pane. Drop in the center or exactly on a corner to swap positions.
+- The target preview now defaults to lavender blue (`#969CD5`). Set `panes.move_target_color` to choose a different color.
+
+### Fixed
+
+- Closing a plain shell pane with `exit` or **Ctrl+D** now ends background jobs even when they redirect all three standard streams and the terminal closes before the shell exits. Other panes and their sessions keep running.
+
 ## 0.23.0 (2026-12-27)
 
 ### Changed
