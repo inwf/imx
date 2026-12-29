@@ -75,6 +75,58 @@ class PaneTerminal:
         assert path.read_text() == expected, command
 
 
+def test_bare_imx_opens_a_plain_shell_and_splits_without_sessions(sessions):
+    sessions.environment["IMX_TEST_VALUE"] = "继承环境变量"
+    terminal = PaneTerminal(sessions, name=None)
+    terminal.visible("0: shell")
+    assert terminal.screen.buffer[0][0].data == "┌"
+    assert (sessions.home / ".config/imx/config.toml").is_file()
+    terminal.command("pwd", "initial-directory", f"{sessions.path}\n")
+    terminal.command("printf '%s|%s|%s' \"$IMX_TEST_VALUE\" \"$IMX_SESSION\" \"$IMX_SESSION_ID\"",
+                     "initial-environment", "继承环境变量||")
+    assert not sessions.sessions()
+    terminal.child.sendline("imx")
+    terminal.visible("No sessions.")
+    terminal.child.expect_prompt("IMX_PROMPT> ")
+    terminal.child.sendline("mkdir 'split here' && cd 'split here'")
+    terminal.child.expect_prompt("IMX_PROMPT> ")
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.command("pwd", "split-directory", f"{sessions.path}/split here\n")
+    terminal.split("down")
+    terminal.visible("2: shell")
+    terminal.command("stty size", "lower-right", "13 48\n")
+    terminal.focus(0)
+    terminal.child.sendline("exit")
+    terminal.wait(lambda: "0: shell" not in terminal.screen.display[0])
+    terminal.focus(1)
+    terminal.command("stty size", "remaining", "13 98\n")
+    assert not sessions.sessions()
+
+
+def test_bare_imx_lists_sessions_in_plain_pane_and_returns_after_detach(sessions):
+    child = sessions.spawn(name=None, cols=180)
+    child.sendline("imx attach dev")
+    child.expect_screen("0: dev")
+    child.expect_prompt()
+    child.send("\x1b\\")
+    child.expect_screen("0: shell")
+    child.expect_prompt("IMX_PROMPT> ")
+    sessions.wait(lambda: sessions.sessions()[0]["CLIENTS"] == "0")
+    row = sessions.sessions()[0]
+    listings = []
+    for command in ("imx", "imx ls", "imx list"):
+        output = sessions.command(child, f"printf '\\033[2J\\033[H'; {command}")
+        header, session = output.splitlines()[:2]
+        assert header.split() == ["NAME", "PID", "CLIENTS", "CREATED", "STATUS", "DIRECTORY"]
+        assert session.split() == " ".join(row.values()).split()
+        listings.append((header, session))
+    assert listings[0] == listings[1] == listings[2]
+    child.sendline("exit")
+    child.expect(pexpect.EOF)
+    assert sessions.sessions() == [row]
+
+
 def test_panes_inherit_directory_and_attach_independent_sessions(sessions):
     terminal = PaneTerminal(sessions)
     directory = sessions.path / "current directory"
@@ -718,6 +770,23 @@ def test_idle_panes_wait_for_events(sessions):
     time.sleep(1)
     after = frontend.num_ctx_switches().voluntary
     assert after - before <= 2
+
+
+@pytest.mark.parametrize("close", ["exit\r", "\x04", "\x1bw"])
+def test_closing_bare_imx_returns_to_outer_shell(sessions, close):
+    outer = ScreenProcess("/bin/bash", ["--noprofile", "--norc"], env=sessions.environment,
+                          cwd=str(sessions.path), dimensions=(30, 100), encoding="utf-8", timeout=10)
+    sessions.clients.append(outer)
+    outer.delaybeforesend = 0
+    outer.expect_prompt()
+    outer.sendline("stty -g > before; imx && stty -g > after && printf 'OUTER_%s\\n' READY")
+    outer.expect_screen("0: shell")
+    outer.expect_prompt()
+    outer.send(close)
+    outer.expect_screen("OUTER_READY")
+    outer.expect_prompt()
+    assert (sessions.path / "before").read_text() == (sessions.path / "after").read_text()
+    assert not sessions.sessions()
 
 
 @pytest.mark.parametrize("close", ["exit\r", "\x1bw"])

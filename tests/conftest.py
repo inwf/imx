@@ -114,6 +114,8 @@ class SessionEnvironment:
         self.environment = os.environ.copy()
         self.environment.pop("IMX_SESSION", None)
         self.environment.pop("IMX_SESSION_ID", None)
+        self.environment.pop("IMX_PANE", None)
+        self.environment.pop("IMX_WORKSPACE", None)
         self.environment.pop("ZMX_SESSION", None)
         self.environment.pop("ZDOTDIR", None)
         self.environment.update(
@@ -148,7 +150,7 @@ class SessionEnvironment:
     def spawn(self, name="dev", initialize=True, rows=24, cols=80):
         child = ScreenProcess(
             str(self.binary),
-            ["attach", "--", name],
+            ["attach", "--", name] if name is not None else [],
             cwd=str(self.path),
             env=self.environment,
             dimensions=(rows, cols),

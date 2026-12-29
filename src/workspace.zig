@@ -1275,7 +1275,7 @@ fn encodeKey(writer: *std.Io.Writer, key: vaxis.Key, released: bool, term: *vt.T
     try vt.input.encodeKey(writer, .{ .action = if (released) .release else .press, .key = mapped, .mods = .{ .ctrl = key.mods.ctrl, .alt = key.mods.alt, .shift = key.mods.shift, .super = key.mods.super, .caps_lock = key.mods.caps_lock, .num_lock = key.mods.num_lock }, .consumed_mods = .{ .shift = true }, .utf8 = text, .unshifted_codepoint = codepoint }, options);
 }
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, name: []const u8, preferences: @import("settings.zig").Settings, read_only: bool) !void {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, session: ?[]const u8, preferences: @import("settings.zig").Settings, read_only: bool) !void {
     _ = try sys.check(c.prctl(c.PR_SET_CHILD_SUBREAPER, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)), "prctl(pane children)");
     var environment = try environ.createMap(allocator);
     defer environment.deinit();
@@ -1324,7 +1324,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     app.geometry = try layout.Layout.init(allocator, app.size, .{ preferences.horizontal_gap, preferences.vertical_gap });
     defer app.geometry.deinit(allocator);
     const canvas = app.geometry.canvas();
-    const initial = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, name, null);
+    const initial = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, session, null);
     app.focused = initial;
     var raw = app.termios;
     c.cfmakeraw(&raw);
