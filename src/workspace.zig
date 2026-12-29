@@ -324,7 +324,7 @@ const App = struct {
     vx: vaxis.Vaxis,
     focused_border_color: vaxis.Color,
     move_preview: @import("settings.zig").MovePreview,
-    output: protocol.Queue = .{ .limit = 16 * 1024 * 1024 },
+    output: protocol.Queue = .{ .limit = protocol.max_output },
     keys: keyboard.Input,
     keyboard_flags: u5 = 5,
     status: ?[]u8 = null,

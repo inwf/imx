@@ -631,13 +631,9 @@ def test_exiting_pane_terminates_its_ordinary_shell_jobs(sessions, close):
 
 
 @pytest.mark.parametrize("split", [False, True], ids=["initial", "split"])
-@pytest.mark.parametrize("close", [
-    pytest.param("exit\r", id="exit"),
-    pytest.param("\x04", id="ctrl-d"),
-    # exec 关闭伪终端后，窗格主进程仍短暂运行，确保先收到 EOF。
-    pytest.param("exec sleep 0.1 </dev/null >/dev/null 2>&1\r", id="pty-eof-first"),
-])
-def test_exiting_pane_terminates_redirected_jobs(sessions, split, close):
+@pytest.mark.parametrize("close", ["exit\r", "\x04"], ids=["exit", "ctrl-d"])
+@pytest.mark.parametrize("early_eof", [False, True], ids=["normal", "pty-eof-first"])
+def test_exiting_pane_terminates_redirected_jobs(sessions, split, close, early_eof):
     terminal = PaneTerminal(sessions, name="dev" if split else None)
     if split:
         dev = sessions.sessions()[0]
@@ -645,6 +641,9 @@ def test_exiting_pane_terminates_redirected_jobs(sessions, split, close):
         terminal.visible("1: shell")
 
     path = sessions.path / "job.pid"
+    if early_eof:
+        # 两种退出方式都触发 EXIT，重定向后主进程存活到伪终端关闭之后。
+        terminal.child.sendline("trap 'exec sleep 0.2 </dev/null >/dev/null 2>&1' EXIT")
     terminal.child.sendline("sleep 40 </dev/null >task.log 2>&1 & echo $! >job.pid")
     terminal.wait(lambda: path.exists() and path.read_text().strip().isdigit())
     job = psutil.Process(int(path.read_text()))
@@ -659,7 +658,7 @@ def test_exiting_pane_terminates_redirected_jobs(sessions, split, close):
             terminal.child.expect(pexpect.EOF)
             terminal.child.close()
             assert terminal.child.exitstatus == 0
-        assert not job.is_running()
+        assert not job.is_running(), f"窗格关闭后仍有后台进程 {job.pid}"
     finally:
         if job.is_running():
             job.terminate()
