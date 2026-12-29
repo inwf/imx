@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
 import sys
 import time
@@ -88,19 +89,23 @@ def main():
     version = sys.argv[3]
     case = sys.argv[4]
     assert os.geteuid() == 0
+    # 在独立进程里创建普通用户可访问的系统目录，权限测试在用户自己的 shell 里设置 umask。
+    os.umask(0o022)
     checked("mount", "--make-rprivate", "/")
     overlay(directory / "etc", "/etc")
     overlay(directory / "usr", "/usr")
     system = directory / "system"
     system.mkdir()
     checked("mount", "--bind", str(system), "/usr/local")
-    checked("mount", "--bind", str(ROOT), "/mnt")
+    users = directory / "users"
+    users.mkdir()
+    checked("mount", "--bind", str(users), "/mnt")
     sudo_run = directory / "sudo-run"
     sudo_run.mkdir(mode=0o700)
     checked("mount", "--bind", str(sudo_run), "/run/sudo")
-    mapped = Path("/mnt") / directory.relative_to(ROOT)
+    mapped = Path("/mnt")
     home = mapped / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     checked("useradd", "--no-create-home", "--home-dir", str(home), "--shell", "/bin/bash", USERNAME)
     checked("chpasswd", input=f"{USERNAME}:{PASSWORD}\n")
     account = pwd.getpwnam(USERNAME)
@@ -231,15 +236,19 @@ def main():
                 child.send("\x1b\\")
                 child.expect_prompt("SYSTEM_PROMPT> ")
         if case in ("completion", "completion-usr"):
+            fixtures = mapped / "completion"
+            fixtures.mkdir()
+            for path in (ROOT / "tests/completion").iterdir():
+                shutil.copyfile(path, fixtures / path.name)
             for shell in ("bash", "zsh", "fish"):
-                with CompletionShell(environment, shell, user=USERNAME, fixtures=Path("/mnt/tests/completion")) as terminal:
+                with CompletionShell(environment, shell, user=USERNAME, fixtures=fixtures) as terminal:
                     completed = terminal.complete("imx a\t")
                     assert completed == "imx attach ", f"{shell}: {completed!r}\n{terminal.log.getvalue()!r}"
                     assert terminal.complete("imx attach d\t") == "imx attach dev "
             command(child, "sudo -k")
             installed(child, "imx update --force")
             for shell in ("bash", "zsh", "fish"):
-                with CompletionShell(environment, shell, user=USERNAME, fixtures=Path("/mnt/tests/completion")) as terminal:
+                with CompletionShell(environment, shell, user=USERNAME, fixtures=fixtures) as terminal:
                     assert terminal.complete("imx c\t") == "imx cat "
                     assert terminal.complete("imx kill d\t") == "imx kill dev "
         if case in ("reinstall", "update", "update-inside"):

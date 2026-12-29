@@ -352,7 +352,8 @@ def test_invalid_shell_fails_without_creating_session(sessions, shell, error):
 
 
 def test_runtime_directory_permissions(sessions):
-    sessions.runtime.mkdir(mode=0o755)
+    sessions.runtime.mkdir()
+    sessions.runtime.chmod(0o755)
     result = sessions.run("list", check=False)
     assert result.returncode != 0
     assert "UnsafeRuntimeDirectory" in result.stderr

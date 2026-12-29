@@ -17,4 +17,7 @@ if not ready:
     raise TimeoutError("终端没有回复光标位置查询")
 response = os.read(0, 128)
 termios.tcsetattr(0, termios.TCSANOW, previous)
-Path(sys.argv[1]).write_text(json.dumps({"response": response.hex()}))
+destination = Path(sys.argv[1])
+pending = destination.with_suffix(".pending")
+pending.write_text(json.dumps({"response": response.hex()}))
+pending.replace(destination)
