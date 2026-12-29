@@ -166,6 +166,12 @@ const Pane = struct {
         self.starting = .{ .fd = ready[0], .deadline = deadline };
     }
 
+    fn childExited(self: *Pane, status: c_int) !void {
+        try @import("server.zig").terminateSession(self.pid);
+        self.pid = 0;
+        self.exit_status = status;
+    }
+
     fn directory(self: *Pane) ![]u8 {
         const app = self.app;
         var path: [64]u8 = undefined;
@@ -1442,8 +1448,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                         if (pid == 0) break;
                         for (app.panes.items) |pane| {
                             if (pane.pid != pid) continue;
-                            pane.exit_status = status;
-                            try @import("server.zig").terminateSession(pane.pid);
+                            try pane.childExited(status);
                             break;
                         }
                     }
@@ -1530,10 +1535,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
                     // 初始会话退出时，新启动的 shell 也要继承当前窗格尺寸。
                     if (pane.reflow_pending) try app.finishReflow();
                     if (n == 0) {
-                        var status: c_int = pane.exit_status orelse 0;
                         app.cancelConfirmation(pane);
-                        if (pane.exit_status == null) _ = try sys.check(c.waitpid(pane.pid, &status, 0), "waitpid(pane)");
-                        pane.pid = 0;
+                        if (pane.exit_status == null) {
+                            var status: c_int = undefined;
+                            _ = try sys.check(c.waitpid(pane.pid, &status, 0), "waitpid(pane)");
+                            try pane.childExited(status);
+                        }
+                        const status = pane.exit_status.?;
                         sys.close(pane.fd);
                         pane.fd = -1;
                         if (pane.closing != null) continue;

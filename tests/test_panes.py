@@ -630,6 +630,41 @@ def test_exiting_pane_terminates_its_ordinary_shell_jobs(sessions, close):
     assert sessions.sessions()[0]["NAME"] == "dev"
 
 
+@pytest.mark.parametrize("split", [False, True], ids=["initial", "split"])
+@pytest.mark.parametrize("close", [
+    pytest.param("exit\r", id="exit"),
+    pytest.param("\x04", id="ctrl-d"),
+    # exec 关闭伪终端后，窗格主进程仍短暂运行，确保先收到 EOF。
+    pytest.param("exec sleep 0.1 </dev/null >/dev/null 2>&1\r", id="pty-eof-first"),
+])
+def test_exiting_pane_terminates_redirected_jobs(sessions, split, close):
+    terminal = PaneTerminal(sessions, name="dev" if split else None)
+    if split:
+        dev = sessions.sessions()[0]
+        terminal.split()
+        terminal.visible("1: shell")
+
+    path = sessions.path / "job.pid"
+    terminal.child.sendline("sleep 40 </dev/null >task.log 2>&1 & echo $! >job.pid")
+    terminal.wait(lambda: path.exists() and path.read_text().strip().isdigit())
+    job = psutil.Process(int(path.read_text()))
+    try:
+        sessions.wait(lambda: job.name() == "sleep")
+        terminal.child.send(close)
+        if split:
+            terminal.wait(lambda: all("1: shell" not in row for row in terminal.screen.display))
+            assert sessions.sessions() == [dev]
+            terminal.command("printf '%s' \"$IMX_SESSION\"", "remaining-session", "dev")
+        else:
+            terminal.child.expect(pexpect.EOF)
+            terminal.child.close()
+            assert terminal.child.exitstatus == 0
+        assert not job.is_running()
+    finally:
+        if job.is_running():
+            job.terminate()
+
+
 @pytest.mark.parametrize("shell", ["/bin/bash", "/usr/bin/zsh", "/usr/bin/fish"])
 def test_new_pane_starts_selected_shell_in_current_directory(sessions, shell):
     sessions.environment["SHELL"] = shell
