@@ -146,7 +146,8 @@ const Server = struct {
 
     fn watch(self: *Server, operation: c_int, fd: c_int, id: u64, readable: bool, writable: bool) !void {
         var event: c.struct_epoll_event = std.mem.zeroes(c.struct_epoll_event);
-        if (readable) event.events |= c.EPOLLIN | c.EPOLLRDHUP;
+        // 暂停读取期间，挂断仍会触发 epoll。只通知一次，恢复读取时由 updateSession 重新注册。
+        event.events = if (readable) c.EPOLLIN | c.EPOLLRDHUP else c.EPOLLONESHOT;
         if (writable) event.events |= c.EPOLLOUT;
         event.data.u64 = id;
         _ = try sys.check(c.epoll_ctl(self.epoll, operation, fd, &event), "epoll_ctl");
@@ -726,6 +727,14 @@ const Server = struct {
     }
 
     fn clientEvent(self: *Server, client: *Client, events: u32) !void {
+        const hung_up = events & c.EPOLLHUP != 0;
+        if (hung_up and !client.canRead()) {
+            // 客户端分离时可能还有输入留在内核缓冲区，等 PTY 有空间后再读到 EOF。
+            var unread: c_int = 0;
+            _ = try sys.check(c.ioctl(client.fd, c.FIONREAD, &unread), "ioctl(pending client input)");
+            if (unread != 0) return;
+            return self.dropClient(client);
+        }
         // 同轮 epoll_wait 返回的另一个客户端可能已经填满了输入队列。
         if (events & c.EPOLLIN != 0 and client.canRead()) {
             const alive = client.reader.receive(self.allocator, client.fd) catch |err| switch (err) {
@@ -759,7 +768,7 @@ const Server = struct {
                 if (client.closing) break;
             }
         }
-        if (events & c.EPOLLOUT != 0) {
+        if (!hung_up and events & c.EPOLLOUT != 0) {
             // 已经发送部分字节的输出必须先完成，保持切换消息的字节顺序。
             if (client.live_started) {
                 client.flushLive() catch |err| switch (err) {

@@ -302,3 +302,21 @@ def test_large_paste_waits_for_a_busy_foreground_program(sessions, name):
     sessions.wait(lambda: not child.isalive() or (path.exists() and path.stat().st_size >= len(data)))
     assert child.isalive()
     assert path.read_bytes() == data
+
+
+def test_detach_drains_paste_queued_while_program_is_busy(sessions):
+    child = sessions.spawn()
+    child.sendline("stty raw -echo; printf '\\033[?2004hPASTE_READY'; "
+                   "while [[ ! -e drain ]]; do sleep 0.01; done; exec cat >received")
+    child.expect_screen("PASTE_READY")
+    # 超过后台暂停读取的阈值，且剩余部分可以放进套接字缓冲区。
+    packet = "\x1b[200~" + "x" * (160 * 1024) + "\x1b[201~"
+    try:
+        child.send(packet + "\x1b\\")
+        child.expect(pexpect.EOF)
+    finally:
+        (sessions.path / "drain").touch()
+    dest = sessions.path / "received"
+    sessions.wait(lambda: dest.exists() and dest.stat().st_size >= len(packet))
+    assert dest.read_bytes() == packet.encode()
+    sessions.wait(lambda: sessions.sessions()[0]["CLIENTS"] == "0")
