@@ -481,7 +481,7 @@ const Selector = struct {
                 deadline.include(directory.deadline);
                 event.* = if (directory.query) |query| query.pollEvent() else sys.inactive;
             }
-            try deadline.poll(fds, "poll(select)");
+            _ = try deadline.poll(fds, "poll(select)");
             const ready: Fds = .{ .values = fds[0..Fds.len].* };
             if (ready.get(.signal).revents & c.POLLIN != 0) {
                 var info: c.struct_signalfd_siginfo = undefined;
@@ -512,7 +512,7 @@ const Selector = struct {
                 continue;
             }
             for (self.directories, fds[Fds.len..]) |*directory, event| {
-                if (directory.query) |*query| try query.update(self.allocator, event);
+                if (directory.query) |*query| try query.update(self.allocator, event.revents);
             }
             if (ready.get(.preview).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) try self.receive();
             if (self.fd >= 0 and ready.get(.preview).revents & c.POLLOUT != 0) self.request.flush(self.fd, true) catch |err| switch (err) {

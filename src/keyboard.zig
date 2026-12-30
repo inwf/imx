@@ -320,6 +320,52 @@ pub const Input = struct {
     }
 };
 
+pub fn encodeKey(writer: *std.Io.Writer, key: vaxis.Key, released: bool, term: *vt.Terminal) !void {
+    const codepoint = key.codepoint;
+    var mapped: vt.input.Key = if (codepoint < 128) vt.input.Key.fromASCII(@intCast(codepoint)) orelse .unidentified else .unidentified;
+    inline for (@typeInfo(vt.input.Key).@"enum".field_names) |field| {
+        if (@hasDecl(vaxis.Key, field)) {
+            if (codepoint == @field(vaxis.Key, field)) mapped = @field(vt.input.Key, field);
+        }
+        if (comptime std.mem.startsWith(u8, field, "numpad_")) {
+            const name = "kp_" ++ field[7..];
+            if (@hasDecl(vaxis.Key, name)) {
+                if (codepoint == @field(vaxis.Key, name)) mapped = @field(vt.input.Key, field);
+            }
+        }
+    }
+    inline for (.{
+        .{ "menu", "context_menu" },
+        .{ "left_shift", "shift_left" },
+        .{ "right_shift", "shift_right" },
+        .{ "left_control", "control_left" },
+        .{ "right_control", "control_right" },
+        .{ "left_alt", "alt_left" },
+        .{ "right_alt", "alt_right" },
+        .{ "left_super", "meta_left" },
+        .{ "right_super", "meta_right" },
+        .{ "lower_volume", "audio_volume_down" },
+        .{ "raise_volume", "audio_volume_up" },
+        .{ "mute_volume", "audio_volume_mute" },
+    }) |names| if (codepoint == @field(vaxis.Key, names[0])) {
+        mapped = @field(vt.input.Key, names[1]);
+    };
+    inline for (.{ "left", "right", "up", "down" }) |name| if (codepoint == @field(vaxis.Key, name)) {
+        mapped = @field(vt.input.Key, "arrow_" ++ name);
+    };
+    var buffer: [4]u8 = undefined;
+    const text = key.text orelse blk: {
+        if ((key.mods.ctrl or key.mods.super) and term.screens.active.kitty_keyboard.current().int() != 0) break :blk "";
+        var cp = key.shifted_codepoint orelse codepoint;
+        if (cp >= 'a' and cp <= 'z' and key.mods.shift) cp = std.ascii.toUpper(@intCast(cp));
+        if (cp < 32 or cp == 127 or (cp >= 57344 and cp <= 63743) or cp > 0x10ffff) break :blk "";
+        break :blk buffer[0..try std.unicode.utf8Encode(cp, &buffer)];
+    };
+    var options = vt.input.KeyEncodeOptions.fromTerminal(term);
+    options.macos_option_as_alt = .true;
+    try vt.input.encodeKey(writer, .{ .action = if (released) .release else .press, .key = mapped, .mods = .{ .ctrl = key.mods.ctrl, .alt = key.mods.alt, .shift = key.mods.shift, .super = key.mods.super, .caps_lock = key.mods.caps_lock, .num_lock = key.mods.num_lock }, .consumed_mods = .{ .shift = true }, .utf8 = text, .unshifted_codepoint = codepoint }, options);
+}
+
 test "keyboard encodings produce consistent shortcut events" {
     var decoder: Decoder = .{};
     for ([_][]const u8{ "\x10", "\x1b[112;5u", "\x1b[27;5;112~" }) |bytes| {

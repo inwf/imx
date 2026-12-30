@@ -279,9 +279,10 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
         if (viewer) |*view| {
             if (view.dirty and output.pending().len == 0) deadline.include(view.frameDeadline());
         }
-        try deadline.poll(&pollfds.values, "poll(client)");
-        if (!connected and output.pending().len > 0 and pollfds.get(.output).revents == 0 and
-            try sys.monotonicMilliseconds() >= now + 100) return error.TerminalOutputBlocked;
+        if (!try deadline.poll(&pollfds.values, "poll(client)")) {
+            if (!connected and output.pending().len > 0) return error.TerminalOutputBlocked;
+            continue;
+        }
         if (pollfds.get(.signal).revents & c.POLLIN != 0) {
             var info: c.struct_signalfd_siginfo = undefined;
             while ((try sys.read(signal, std.mem.asBytes(&info))) != null) {

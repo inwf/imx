@@ -83,6 +83,10 @@ pub const Reader = struct {
         self.bytes.deinit(allocator);
     }
 
+    pub fn empty(self: *const Reader) bool {
+        return self.offset == self.bytes.items.len;
+    }
+
     pub fn receive(self: *Reader, allocator: std.mem.Allocator, fd: c_int) !bool {
         if (self.offset != 0) {
             const left = self.bytes.items.len - self.offset;

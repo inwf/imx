@@ -91,3 +91,24 @@ def test_expired_escape_can_create_a_pane(sessions):
     terminal.child.send("\x1b")
     terminal.visible("1: shell")
     terminal.command("printf ready", "result", "ready")
+
+
+def test_close_timeout_keeps_other_panes_usable(sessions):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.focus(0)
+    backend = psutil.Process(int(sessions.sessions()[0]["PID"])).parent()
+    terminal.child.send("\x1bw")
+    terminal.visible("Terminate session dev and its programs?")
+    backend.suspend()
+    try:
+        sessions.wait(lambda: backend.status() == psutil.STATUS_STOPPED)
+        terminal.child.send("\r")
+        terminal.focus(1)
+        terminal.command("printf ready", "before-timeout", "ready")
+        terminal.visible("SessionCloseTimeout")
+        terminal.command("printf ready", "after-timeout", "ready")
+    finally:
+        backend.resume()
+    terminal.command("printf ready", "after-resume", "ready")

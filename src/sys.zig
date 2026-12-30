@@ -67,15 +67,21 @@ pub const Deadline = struct {
         return @intCast(std.math.clamp(at - now, 0, std.math.maxInt(c_int)));
     }
 
-    pub fn poll(self: Deadline, fds: []c.struct_pollfd, operation: []const u8) !void {
+    pub fn poll(self: Deadline, fds: []c.struct_pollfd, operation: []const u8) !bool {
         while (true) {
             const result = c.poll(fds.ptr, @intCast(fds.len), self.timeout(try monotonicMilliseconds()));
             if (result < 0 and c.__errno_location().* == c.EINTR) continue;
-            _ = try check(result, operation);
-            return;
+            return try check(result, operation) > 0;
         }
     }
 };
+
+pub fn processDirectory(io: std.Io, pid: c.pid_t, buffer: []u8) ![]const u8 {
+    var path: [64]u8 = undefined;
+    const link = try std.fmt.bufPrint(&path, "/proc/{d}/cwd", .{pid});
+    const length = try std.Io.Dir.readLinkAbsolute(io, link, buffer);
+    return buffer[0..length];
+}
 
 pub fn socketTimeout(fd: c_int, milliseconds: u32) !void {
     const timeout: c.struct_timeval = .{ .tv_sec = milliseconds / 1000, .tv_usec = (milliseconds % 1000) * 1000 };
@@ -259,3 +265,15 @@ pub const Size = struct {
         return result;
     }
 };
+
+test "poll deadline uses the earliest enabled timer and never waits past an expired timer" {
+    var deadline: Deadline = .{};
+    try std.testing.expectEqual(-1, deadline.timeout(1));
+    deadline.include(42);
+    deadline.include(null);
+    deadline.include(24);
+    deadline.include(30);
+    try std.testing.expectEqual(14, deadline.timeout(10));
+    try std.testing.expectEqual(0, deadline.timeout(24));
+    try std.testing.expectEqual(0, deadline.timeout(30));
+}

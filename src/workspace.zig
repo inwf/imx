@@ -12,7 +12,9 @@ const context = @import("pane_context.zig");
 const render = @import("pane_render.zig");
 const selection = @import("pane_selection.zig");
 const reload = @import("reload.zig");
-const DirectoryRequest = @import("pane_directory.zig").Request;
+const pane_session = @import("pane_session.zig");
+const DirectoryRequest = pane_session.DirectoryRequest;
+const CloseRequest = pane_session.CloseRequest;
 const Rect = render.Rect;
 const Stream = @TypeOf(@as(*vt.Terminal, undefined).vtStream());
 const Handler = @FieldType(Stream, "handler");
@@ -35,41 +37,6 @@ const Direction = enum {
 };
 const Resize = enum { grow, shrink };
 const MouseMode = @FieldType(vt.input.MouseEncodeOptions, "event");
-
-const CloseRequest = struct {
-    fd: c_int,
-    input: protocol.Queue = .{},
-    reader: protocol.Reader = .{},
-    deadline: ?i64 = null,
-
-    fn start(self: *CloseRequest) !void {
-        // 确认前不计时，后台终止会话进程最多需要五秒。
-        self.deadline = try sys.monotonicMilliseconds() + 6000;
-    }
-
-    fn poll(self: *CloseRequest, allocator: std.mem.Allocator, events: c_short, now: i64) !bool {
-        if (now >= self.deadline.?) return error.SessionCloseTimeout;
-        if (events & c.POLLOUT != 0) try self.input.flush(self.fd, true);
-        if (events & (c.POLLIN | c.POLLHUP | c.POLLERR) == 0) return false;
-        const alive = try self.reader.receive(allocator, self.fd);
-        if (try self.reader.next()) |reply| {
-            switch (reply.tag) {
-                .ok => if (reply.payload.len != 0) return error.InvalidMessage,
-                .failure => if (!std.mem.eql(u8, reply.payload, "SessionNotFound")) return error.SessionCloseFailed,
-                else => return error.InvalidMessage,
-            }
-            return true;
-        }
-        if (!alive) return error.ConnectionClosed;
-        return false;
-    }
-
-    fn deinit(self: *CloseRequest, allocator: std.mem.Allocator) void {
-        sys.close(self.fd);
-        self.input.deinit(allocator);
-        self.reader.deinit(allocator);
-    }
-};
 
 const Pane = struct {
     app: *App,
@@ -205,38 +172,31 @@ const Pane = struct {
 
     fn directory(self: *Pane) ![]u8 {
         const app = self.app;
-        var path: [64]u8 = undefined;
-        const link = try std.fmt.bufPrint(&path, "/proc/{d}/cwd", .{self.pid});
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const length = try std.Io.Dir.readLinkAbsolute(app.io, link, &buffer);
-        return app.allocator.dupe(u8, buffer[0..length]);
+        return app.allocator.dupe(u8, try sys.processDirectory(app.io, self.pid, &buffer));
     }
 
     fn pollStartup(self: *Pane, query_events: c_short, startup_events: c_short, now: i64) !void {
         const allocator = self.app.allocator;
         if (self.directory_request) |*request| {
-            if (now >= request.deadline) return error.SessionDirectoryTimeout;
-            if (query_events & c.POLLOUT != 0) try request.output.flush(request.fd, true);
-            if (query_events & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
-                if (try request.read(allocator, self.app.io)) |path| {
-                    var transferred = false;
-                    defer if (!transferred) allocator.free(path);
-                    if (self.directory_source) |id| for (self.app.panes.items) |source| {
-                        if (source.id != id) continue;
-                        if (source.attached) |state| if (std.mem.eql(u8, state.value.session, request.name)) {
-                            const remembered = try allocator.dupe(u8, path);
-                            allocator.free(source.cwd);
-                            source.cwd = remembered;
-                        };
+            if (try request.poll(allocator, self.app.io, query_events, now)) |path| {
+                var transferred = false;
+                defer if (!transferred) allocator.free(path);
+                if (self.directory_source) |id| for (self.app.panes.items) |source| {
+                    if (source.id != id) continue;
+                    if (source.attached) |state| if (std.mem.eql(u8, state.value.session, request.query.name)) {
+                        const remembered = try allocator.dupe(u8, path);
+                        allocator.free(source.cwd);
+                        source.cwd = remembered;
                     };
-                    const deadline = request.deadline;
-                    request.deinit(allocator);
-                    self.directory_request = null;
-                    allocator.free(self.cwd);
-                    self.cwd = path;
-                    transferred = true;
-                    return self.spawn(null, deadline);
-                }
+                };
+                const deadline = request.deadline;
+                request.deinit(allocator);
+                self.directory_request = null;
+                allocator.free(self.cwd);
+                self.cwd = path;
+                transferred = true;
+                return self.spawn(null, deadline);
             }
         }
         if (self.starting) |startup| {
@@ -251,21 +211,6 @@ const Pane = struct {
                 }
             }
         }
-    }
-
-    fn prepareClose(self: *Pane, state: context.State) !?CloseRequest {
-        std.debug.assert(!state.read_only);
-        const app = self.app;
-        var root = try config.Config.initPath(app.allocator, app.io, state.directory);
-        defer root.deinit();
-        const fd = @import("connection.zig").openExistingNonblocking(app.io, &root, state.session) catch |err| switch (err) {
-            error.SessionNotFound => return null,
-            else => return err,
-        };
-        var request: CloseRequest = .{ .fd = fd };
-        errdefer request.deinit(app.allocator);
-        try request.input.message(app.allocator, .kill, state.session);
-        return request;
     }
 
     fn flushOptions(self: *Pane) !void {
@@ -662,7 +607,7 @@ const App = struct {
                         continue;
                     }
                     if (self.confirmation != null) continue;
-                    const prepared = pane.prepareClose(state.value) catch |err| {
+                    const prepared = CloseRequest.init(self.allocator, self.io, state.value) catch |err| {
                         try self.closeFailure(pane, err);
                         continue;
                     };
@@ -1051,7 +996,7 @@ const App = struct {
                 }
                 var writer: std.Io.Writer.Allocating = .init(self.allocator);
                 defer writer.deinit();
-                try encodeKey(&writer.writer, key, event == .key_release, &pane.term);
+                try keyboard.encodeKey(&writer.writer, key, event == .key_release, &pane.term);
                 try pane.input.append(self.allocator, writer.written());
                 return;
             },
@@ -1321,52 +1266,6 @@ fn deviceAttributes(_: *Handler) vt.device_attributes.Attributes {
     return .{};
 }
 
-fn encodeKey(writer: *std.Io.Writer, key: vaxis.Key, released: bool, term: *vt.Terminal) !void {
-    const codepoint = key.codepoint;
-    var mapped: vt.input.Key = if (codepoint < 128) vt.input.Key.fromASCII(@intCast(codepoint)) orelse .unidentified else .unidentified;
-    inline for (@typeInfo(vt.input.Key).@"enum".field_names) |field| {
-        if (@hasDecl(vaxis.Key, field)) {
-            if (codepoint == @field(vaxis.Key, field)) mapped = @field(vt.input.Key, field);
-        }
-        if (comptime std.mem.startsWith(u8, field, "numpad_")) {
-            const name = "kp_" ++ field[7..];
-            if (@hasDecl(vaxis.Key, name)) {
-                if (codepoint == @field(vaxis.Key, name)) mapped = @field(vt.input.Key, field);
-            }
-        }
-    }
-    inline for (.{
-        .{ "menu", "context_menu" },
-        .{ "left_shift", "shift_left" },
-        .{ "right_shift", "shift_right" },
-        .{ "left_control", "control_left" },
-        .{ "right_control", "control_right" },
-        .{ "left_alt", "alt_left" },
-        .{ "right_alt", "alt_right" },
-        .{ "left_super", "meta_left" },
-        .{ "right_super", "meta_right" },
-        .{ "lower_volume", "audio_volume_down" },
-        .{ "raise_volume", "audio_volume_up" },
-        .{ "mute_volume", "audio_volume_mute" },
-    }) |names| if (codepoint == @field(vaxis.Key, names[0])) {
-        mapped = @field(vt.input.Key, names[1]);
-    };
-    inline for (.{ "left", "right", "up", "down" }) |name| if (codepoint == @field(vaxis.Key, name)) {
-        mapped = @field(vt.input.Key, "arrow_" ++ name);
-    };
-    var buffer: [4]u8 = undefined;
-    const text = key.text orelse blk: {
-        if ((key.mods.ctrl or key.mods.super) and term.screens.active.kitty_keyboard.current().int() != 0) break :blk "";
-        var cp = key.shifted_codepoint orelse codepoint;
-        if (cp >= 'a' and cp <= 'z' and key.mods.shift) cp = std.ascii.toUpper(@intCast(cp));
-        if (cp < 32 or cp == 127 or (cp >= 57344 and cp <= 63743) or cp > 0x10ffff) break :blk "";
-        break :blk buffer[0..try std.unicode.utf8Encode(cp, &buffer)];
-    };
-    var options = vt.input.KeyEncodeOptions.fromTerminal(term);
-    options.macos_option_as_alt = .true;
-    try vt.input.encodeKey(writer, .{ .action = if (released) .release else .press, .key = mapped, .mods = .{ .ctrl = key.mods.ctrl, .alt = key.mods.alt, .shift = key.mods.shift, .super = key.mods.super, .caps_lock = key.mods.caps_lock, .num_lock = key.mods.num_lock }, .consumed_mods = .{ .shift = true }, .utf8 = text, .unshifted_codepoint = codepoint }, options);
-}
-
 pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, session: ?[]const u8, preferences: @import("settings.zig").Settings, read_only: bool) !void {
     _ = try sys.check(c.prctl(c.PR_SET_CHILD_SUBREAPER, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)), "prctl(pane children)");
     var environment = try environ.createMap(allocator);
@@ -1457,7 +1356,7 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
             .listener = sys.pollFd(pane.listener, true, false),
             .control = sys.pollFd(pane.control orelse -1, true, pane.options_pending),
             .closing = if (pane.closing) |r| sys.pollFd(r.fd, true, r.input.pending().len > 0) else sys.inactive,
-            .directory = if (pane.directory_request) |r| sys.pollFd(r.fd, true, r.output.pending().len > 0) else sys.inactive,
+            .directory = if (pane.directory_request) |r| r.query.pollEvent() else sys.inactive,
             .startup = if (pane.starting) |r| sys.pollFd(r.fd, true, false) else sys.inactive,
         });
         paneFds(fds, index).* = group.values;
@@ -1645,7 +1544,7 @@ fn loop(app: *App, signals: c_int) !void {
         }
         try fds.resize(allocator, WorkspaceFds.len + app.panes.items.len * PaneFds.len);
         const deadline = preparePoll(app, signals, fds.items);
-        try deadline.poll(fds.items, "poll(workspace)");
+        _ = try deadline.poll(fds.items, "poll(workspace)");
         const now = try sys.monotonicMilliseconds();
         const events: WorkspaceFds = .{ .values = fds.items[0..WorkspaceFds.len].* };
         try updateTimers(app, now);

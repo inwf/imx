@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const c = sys.c;
 const config = @import("config.zig");
+const sessions = @import("sessions.zig");
 const protocol = @import("protocol.zig");
 const terminal = @import("terminal.zig");
 const preview = @import("preview.zig");
@@ -355,14 +356,12 @@ const Server = struct {
 
     fn currentDirectory(self: *Server, session: *const Session) ![]u8 {
         if (session.exited) return error.SessionNotFound;
-        var path: [64]u8 = undefined;
-        const link = try std.fmt.bufPrint(&path, "/proc/{d}/cwd", .{session.pid});
-        var directory: [std.fs.max_path_bytes]u8 = undefined;
-        const length = std.Io.Dir.readLinkAbsolute(self.io, link, &directory) catch |err| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const directory = sys.processDirectory(self.io, session.pid, &buffer) catch |err| {
             if (err == error.FileNotFound) return error.SessionNotFound;
             return err;
         };
-        return std.fmt.allocPrint(self.allocator, "{f}", .{std.zig.fmtString(directory[0..length])});
+        return std.fmt.allocPrint(self.allocator, "{f}", .{std.zig.fmtString(directory)});
     }
 
     fn respond(self: *Server, client: *Client, tag: protocol.Tag, payload: []const u8) !void {
@@ -638,22 +637,22 @@ const Server = struct {
                                 try sys.formatDateTime(&created, session.created, options.created_format),
                                 directory.?,
                             };
-                            for (fields, &widths) |field, *width| width.* = @max(width.*, try displayWidth(field));
+                            for (fields, &widths) |field, *width| width.* = @max(width.*, try sessions.displayWidth(field));
                         }
                     }
-                    try listRow(&builder.writer, headings, widths, table);
+                    try sessions.writeRow(&builder.writer, &headings, &widths, table);
                     for (names.items) |name| {
                         const session = self.sessions.get(name).?;
                         var pid: [20]u8 = undefined;
                         var count: [20]u8 = undefined;
                         var created: [sys.max_created_display]u8 = undefined;
-                        try listRow(&builder.writer, .{
+                        try sessions.writeRow(&builder.writer, &.{
                             session.name,
                             try std.fmt.bufPrint(&pid, "{d}", .{session.pid}),
                             try std.fmt.bufPrint(&count, "{d}", .{session.clients.items.len}),
                             try sys.formatDateTime(&created, session.created, options.created_format),
                             directory.?,
-                        }, widths, table);
+                        }, &widths, table);
                     }
                 }
                 client.snapshot = try builder.toOwnedSlice();
@@ -923,26 +922,6 @@ const Server = struct {
         }
     }
 };
-
-fn displayWidth(text: []const u8) !usize {
-    var iterator = (try std.unicode.Utf8View.init(text)).iterator();
-    var width: usize = 0;
-    while (iterator.nextCodepoint()) |codepoint| width += terminal.vt.unicode.codepointWidth(codepoint);
-    return width;
-}
-
-fn listRow(writer: *std.Io.Writer, fields: [5][]const u8, widths: [5]usize, table: bool) !void {
-    for (fields, widths, 0..) |field, width, index| {
-        try writer.writeAll(field);
-        if (index == fields.len - 1) {
-            try writer.writeByte('\n');
-        } else if (table) {
-            try writer.splatByteAll(' ', width - try displayWidth(field) + 2);
-        } else {
-            try writer.writeByte('\t');
-        }
-    }
-}
 
 fn writePty(handler: *Handler, data: []const u8) void {
     const session: *Session = @fieldParentPtr("term", handler.terminal);
