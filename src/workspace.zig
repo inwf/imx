@@ -40,6 +40,29 @@ const CloseRequest = struct {
     fd: c_int,
     input: protocol.Queue = .{},
     reader: protocol.Reader = .{},
+    deadline: ?i64 = null,
+
+    fn start(self: *CloseRequest) !void {
+        // 确认前不计时，后台终止会话进程最多需要五秒。
+        self.deadline = try sys.monotonicMilliseconds() + 6000;
+    }
+
+    fn poll(self: *CloseRequest, allocator: std.mem.Allocator, events: c_short, now: i64) !bool {
+        if (now >= self.deadline.?) return error.SessionCloseTimeout;
+        if (events & c.POLLOUT != 0) try self.input.flush(self.fd, true);
+        if (events & (c.POLLIN | c.POLLHUP | c.POLLERR) == 0) return false;
+        const alive = try self.reader.receive(allocator, self.fd);
+        if (try self.reader.next()) |reply| {
+            switch (reply.tag) {
+                .ok => if (reply.payload.len != 0) return error.InvalidMessage,
+                .failure => if (!std.mem.eql(u8, reply.payload, "SessionNotFound")) return error.SessionCloseFailed,
+                else => return error.InvalidMessage,
+            }
+            return true;
+        }
+        if (!alive) return error.ConnectionClosed;
+        return false;
+    }
 
     fn deinit(self: *CloseRequest, allocator: std.mem.Allocator) void {
         sys.close(self.fd);
@@ -54,6 +77,7 @@ const Pane = struct {
     number: usize,
     pid: c.pid_t = 0,
     exit_status: ?c_int = null,
+    pty_eof: bool = false,
     fd: c_int = -1,
     listener: c_int,
     control: ?c_int = null,
@@ -172,6 +196,13 @@ const Pane = struct {
         self.exit_status = status;
     }
 
+    fn endOfStream(self: *Pane) void {
+        self.app.cancelConfirmation(self);
+        // 提前关闭主端会给仍在退出的前台进程发送 SIGHUP。保留描述符，停止轮询。
+        self.pty_eof = true;
+        self.input.clear();
+    }
+
     fn directory(self: *Pane) ![]u8 {
         const app = self.app;
         var path: [64]u8 = undefined;
@@ -227,13 +258,12 @@ const Pane = struct {
         const app = self.app;
         var root = try config.Config.initPath(app.allocator, app.io, state.directory);
         defer root.deinit();
-        const fd = @import("connection.zig").open(app.allocator, app.io, &root, state.session, false) catch |err| switch (err) {
+        const fd = @import("connection.zig").openExistingNonblocking(app.io, &root, state.session) catch |err| switch (err) {
             error.SessionNotFound => return null,
             else => return err,
         };
         var request: CloseRequest = .{ .fd = fd };
         errdefer request.deinit(app.allocator);
-        _ = try sys.nonblocking(fd, true);
         try request.input.message(app.allocator, .kill, state.session);
         return request;
     }
@@ -441,7 +471,7 @@ const App = struct {
             const size: sys.Size = .{ .cols = pane.rect.width - 2, .rows = pane.rect.height - 2 };
             const reflow = pane.term.cols != size.cols or pane.term.rows != size.rows;
             const resized = if (pane.reflow_pending) old.width != pane.rect.width or old.height != pane.rect.height else reflow;
-            if (resized and pane.fd >= 0) try size.set(pane.fd);
+            if (resized and pane.fd >= 0 and !pane.pty_eof) try size.set(pane.fd);
             // 拖动时立即通知程序。新输出到达前，连续的尺寸变化只需重排一次历史。
             pane.reflow_pending = reflow;
             if (pane.fd < 0) try pane.reflow();
@@ -581,6 +611,47 @@ const App = struct {
         }
     }
 
+    // PTY EOF 和 SIGCHLD 的顺序不固定。读完尾部输出并取得退出状态后才回收窗格。
+    fn finishPane(self: *App, index: usize) !bool {
+        const pane = self.panes.items[index];
+        const status = pane.exit_status.?;
+        std.debug.assert(pane.pty_eof and pane.closing == null);
+        if (pane.close_requested) {
+            try self.remove(index);
+            return self.panes.items.len != 0;
+        }
+        if (self.panes.items.len == 1) {
+            if (status != 0) return error.RequestFailed;
+            if (pane.initial) {
+                // 连接已将原画面移入历史，保留它供外层终端显示。
+                pane.term.screens.active.scroll(.{ .delta_row = -@as(isize, pane.term.rows) });
+                pane.render_pending = true;
+            }
+            return false;
+        }
+        if (!pane.initial) {
+            try self.remove(index);
+            return true;
+        }
+        sys.close(pane.fd);
+        pane.fd = -1;
+        pane.pty_eof = false;
+        pane.initial = false;
+        if (pane.attached) |state| state.deinit();
+        pane.attached = null;
+        if (pane.control) |fd| sys.close(fd);
+        pane.control = null;
+        pane.options_pending = false;
+        pane.detaching = false;
+        pane.spawn(null, try sys.monotonicMilliseconds() + 2000) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try self.remove(index);
+            try self.splitFailure(err);
+        };
+        self.dirty = true;
+        return true;
+    }
+
     fn closeRequested(self: *App) !void {
         for (self.panes.items, 0..) |pane, index| {
             if (!pane.close_requested or pane.closing != null or pane.detaching) continue;
@@ -591,9 +662,14 @@ const App = struct {
                         continue;
                     }
                     if (self.confirmation != null) continue;
-                    if (try pane.prepareClose(state.value)) |request| {
+                    const prepared = pane.prepareClose(state.value) catch |err| {
+                        try self.closeFailure(pane, err);
+                        continue;
+                    };
+                    if (prepared) |request| {
                         if (!self.confirm_session_close) {
                             pane.closing = request;
+                            try pane.closing.?.start();
                             try self.setZoom(false);
                             continue;
                         }
@@ -608,6 +684,15 @@ const App = struct {
             try self.remove(index);
             break;
         }
+    }
+
+    fn closeFailure(self: *App, pane: *Pane, err: anyerror) !void {
+        if (err == error.OutOfMemory) return err;
+        if (pane.closing) |*request| request.deinit(self.allocator);
+        pane.closing = null;
+        pane.close_requested = false;
+        var buffer: [160]u8 = undefined;
+        try self.message(try std.fmt.bufPrint(&buffer, "Cannot confirm session termination in pane {d}: {s}.", .{ pane.number, @errorName(err) }));
     }
 
     fn cancelConfirmation(self: *App, pane: *Pane) void {
@@ -655,8 +740,9 @@ const App = struct {
     }
 
     fn message(self: *App, text: []const u8) !void {
+        const copy = try self.allocator.dupe(u8, text);
         if (self.status) |value| self.allocator.free(value);
-        self.status = try self.allocator.dupe(u8, text);
+        self.status = copy;
         self.dirty = true;
         self.repaint = true;
     }
@@ -786,8 +872,7 @@ const App = struct {
         if (self.panes.items.len == 0) return;
         self.cancelResize();
         self.cancelConfirmation(self.focused);
-        self.output.bytes.clearRetainingCapacity();
-        self.output.offset = 0;
+        self.output.clear();
         self.frame_writer.clearRetainingCapacity();
         try display.finish(&self.frame_writer.writer, self.size);
         try self.output.append(self.allocator, self.frame_writer.written());
@@ -836,7 +921,7 @@ const App = struct {
             var remaining: []const u8 = bytes[0..n];
             while (remaining.len > 0) try self.input(try self.keys.nextEvent(&remaining, now));
             const drag = self.resize_drag orelse break;
-            if (drag.pending == null or self.focused.input.pending().len >= protocol.max_queue - 32768 or
+            if (drag.pending == null or self.focused.input.pending().len >= input_high_water or
                 try sys.monotonicMilliseconds() >= deadline) break;
         }
         try self.flushResize();
@@ -866,6 +951,7 @@ const App = struct {
             if (key.matchExact(vaxis.Key.escape, .{})) {
                 self.cancelConfirmation(confirmation.pane);
             } else if (key.matchExact(vaxis.Key.enter, .{}) or key.matchExact(vaxis.Key.kp_enter, .{})) {
+                try confirmation.request.start();
                 pane.closing = confirmation.request;
                 self.confirmation = null;
                 self.dirty = true;
@@ -926,7 +1012,7 @@ const App = struct {
             }
             return;
         }
-        if (pane.close_requested) return;
+        if (pane.close_requested or pane.pty_eof) return;
         if (result.event) |event| {
             if (event == .key_press and pane.attached != null and pane.attached.?.value.detach.matches(event.key_press, result.bytes)) {
                 pane.detaching = true;
@@ -1312,6 +1398,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         app.vx.deinit(allocator, &writer.writer);
         app.output.deinit(allocator);
         app.frame_writer.deinit();
+        if (app.confirmation) |*confirmation| confirmation.request.deinit(allocator);
         if (app.status) |text| allocator.free(text);
         if (app.configuration_packet) |packet| allocator.free(packet);
         for (app.panes.items) |pane| pane.deinit();
@@ -1339,258 +1426,244 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     try app.vx.resize(allocator, &app.frame_writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
     try app.output.append(allocator, app.frame_writer.written());
     try app.arrange();
+    try loop(&app, signals);
+}
+
+const WorkspaceFds = std.enums.EnumArray(enum { signals, input, output, listener, reload }, c.struct_pollfd);
+const PaneFds = std.enums.EnumArray(enum { pty, listener, control, closing, directory, startup }, c.struct_pollfd);
+const input_high_water = protocol.max_queue - 32768;
+
+fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
+    const listener = app.reload_listener;
+    const shared = WorkspaceFds.init(.{
+        .signals = sys.pollFd(signals, true, false),
+        .input = sys.pollFd(0, app.focused.input.pending().len < input_high_water, false),
+        .output = sys.pollFd(1, false, app.output.pending().len > 0),
+        .listener = sys.pollFd(listener.fd, listener.request == null, false),
+        .reload = if (listener.request) |r| sys.pollFd(r.fd, r.reply == null, r.reply != null) else sys.inactive,
+    });
+    fds[0..WorkspaceFds.len].* = shared.values;
+    var deadline: sys.Deadline = .{};
+    deadline.include(app.keys.deadline);
+    deadline.include(app.reflow_at);
+    if (listener.request) |request| deadline.include(request.deadline);
+    if (app.dirty and app.output.pending().len == 0) deadline.include(app.next_frame);
+    if (app.selection_drag) |drag| if (drag.pane) |pane| deadline.include(pane.selection.deadline);
+    const reading = app.output.pending().len < input_high_water;
+    for (app.panes.items, 0..) |pane, index| {
+        const writing = pane.starting == null and !pane.options_pending and pane.input.pending().len > 0;
+        const group = PaneFds.init(.{
+            .pty = if (pane.pty_eof) sys.inactive else sys.pollFd(pane.fd, reading, writing),
+            .listener = sys.pollFd(pane.listener, true, false),
+            .control = sys.pollFd(pane.control orelse -1, true, pane.options_pending),
+            .closing = if (pane.closing) |r| sys.pollFd(r.fd, true, r.input.pending().len > 0) else sys.inactive,
+            .directory = if (pane.directory_request) |r| sys.pollFd(r.fd, true, r.output.pending().len > 0) else sys.inactive,
+            .startup = if (pane.starting) |r| sys.pollFd(r.fd, true, false) else sys.inactive,
+        });
+        paneFds(fds, index).* = group.values;
+        if (pane.directory_request) |request| deadline.include(request.deadline);
+        if (pane.closing) |request| deadline.include(request.deadline);
+        if (pane.starting) |startup| deadline.include(startup.deadline);
+        deadline.include(pane.hold_until);
+    }
+    return deadline;
+}
+
+fn paneFds(fds: []c.struct_pollfd, index: usize) *[PaneFds.len]c.struct_pollfd {
+    return fds[WorkspaceFds.len + index * PaneFds.len ..][0..PaneFds.len];
+}
+
+fn processSignals(app: *App, signals: c_int) !bool {
+    var info: c.struct_signalfd_siginfo = undefined;
+    while ((try sys.read(signals, std.mem.asBytes(&info))) != null) {
+        if (info.ssi_signo == c.SIGWINCH) {
+            const size = try sys.Size.onResize(0) orelse continue;
+            app.cancelResize();
+            app.cancelSelection();
+            app.size = size;
+            try app.geometry.fit(app.size, app.geometry.gap);
+            app.frame_writer.clearRetainingCapacity();
+            try app.vx.resize(app.allocator, &app.frame_writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
+            try app.output.append(app.allocator, app.frame_writer.written());
+            try app.arrange();
+        } else if (info.ssi_signo == c.SIGCHLD) {
+            while (true) {
+                var status: c_int = undefined;
+                const pid = c.waitpid(-1, &status, c.WNOHANG);
+                if (pid < 0) switch (c.__errno_location().*) {
+                    c.EINTR => continue,
+                    c.ECHILD => break,
+                    else => return sys.failure("waitpid(workspace children)"),
+                };
+                if (pid == 0) break;
+                for (app.panes.items) |pane| {
+                    if (pane.pid != pid) continue;
+                    try pane.childExited(status);
+                    break;
+                }
+            }
+        } else return false;
+    }
+    return true;
+}
+
+fn updateTimers(app: *App, now: i64) !void {
+    if (app.selection_drag) |drag| if (drag.pane) |pane| if (pane.selection.deadline) |until| {
+        if (now >= until) {
+            try pane.selection.tick(&pane.term, now);
+            pane.render_pending = true;
+            app.dirty = true;
+        }
+    };
+    for (app.panes.items) |pane| if (pane.hold_until) |until| {
+        if (now >= until) {
+            pane.hold_until = null;
+            pane.render_pending = true;
+            if (app.visible(pane)) app.dirty = true;
+        }
+    };
+}
+
+fn processControl(pane: *Pane, events: PaneFds) !void {
+    const app = pane.app;
+    const allocator = app.allocator;
+    if (events.get(.listener).revents & c.POLLIN != 0) {
+        const fd = try sys.check(c.accept4(pane.listener, null, null, c.SOCK_CLOEXEC | c.SOCK_NONBLOCK), "accept(pane)");
+        errdefer sys.close(fd);
+        const peer = try config.peer(fd);
+        if (peer.uid != c.getuid()) {
+            return error.UnsafePaneClient;
+        }
+        if (pane.control) |previous| sys.close(previous);
+        app.cancelConfirmation(pane);
+        pane.control = fd;
+        pane.options_pending = false;
+        return;
+    }
+    if (events.get(.control).revents & (c.POLLIN | c.POLLHUP) != 0) {
+        var buffer: [8192]u8 = undefined;
+        if (try sys.read(pane.control.?, &buffer)) |n| {
+            app.cancelConfirmation(pane);
+            if (pane.attached) |state| state.deinit();
+            pane.attached = null;
+            if (n == 0) {
+                sys.close(pane.control.?);
+                pane.control = null;
+                pane.options_pending = false;
+                pane.detaching = false;
+            } else {
+                pane.attached = try std.json.parseFromSlice(context.State, allocator, buffer[0..n], .{ .allocate = .alloc_always });
+                if (app.configuration_packet != null and pane.attached.?.value.reloadable) {
+                    pane.attached.?.value.detach = app.keys.bindings.detach;
+                    pane.options_pending = true;
+                }
+            }
+            if (app.visible(pane)) app.dirty = true;
+        }
+    }
+    if (pane.control != null and events.get(.control).revents & c.POLLOUT != 0) try pane.flushOptions();
+}
+
+fn processPty(pane: *Pane, events: c_short) !void {
+    const app = pane.app;
+    if (!pane.options_pending and events & c.POLLOUT != 0 and events & (c.POLLHUP | c.POLLERR) == 0) try pane.input.flush(pane.fd, false);
+    if (events & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
+        var buffer: [16384]u8 = undefined;
+        if (try sys.readPty(pane.fd, &buffer)) |n| {
+            // 初始会话退出时，新启动的 shell 也要继承当前窗格尺寸。
+            if (pane.reflow_pending) try app.finishReflow();
+            if (n == 0) {
+                pane.endOfStream();
+                return;
+            }
+            pane.stream.nextSlice(buffer[0..n]);
+            if (pane.response_error) |err| return err;
+            pane.render_pending = true;
+            if (pane.stream.handler.semantic_failure) return error.TerminalStateFailure;
+            if (app.visible(pane)) app.dirty = true;
+            if (pane.awaiting_input_output and pane.hold_until == null) {
+                if (pane == app.focused) app.next_frame = 0;
+                pane.awaiting_input_output = false;
+            }
+        }
+    }
+}
+
+const PaneResult = enum { active, removed };
+
+fn processPane(app: *App, index: usize, events: PaneFds, now: i64) !PaneResult {
+    const pane = app.panes.items[index];
+    pane.pollStartup(events.get(.directory).revents, events.get(.startup).revents, now) catch |err| {
+        if (app.panes.items.len == 1 or err == error.OutOfMemory) return err;
+        try app.remove(index);
+        try app.splitFailure(err);
+        return .removed;
+    };
+    try processControl(pane, events);
+    if (pane.closing) |*request| {
+        const closed = request.poll(app.allocator, events.get(.closing).revents, now) catch |err| {
+            try app.closeFailure(pane, err);
+            return .active;
+        };
+        if (closed) {
+            try app.remove(index);
+            return .removed;
+        }
+    }
+    processPty(pane, events.get(.pty).revents) catch |err| {
+        if (err != error.TerminalResponseOverflow or app.panes.items.len == 1) return err;
+        var message: [96]u8 = undefined;
+        try app.message(try std.fmt.bufPrint(&message, "Pane {d} closed: TerminalResponseOverflow.", .{pane.number}));
+        try app.remove(index);
+        return .removed;
+    };
+    return .active;
+}
+
+fn loop(app: *App, signals: c_int) !void {
+    const allocator = app.allocator;
+    const listener = app.reload_listener;
     var fds: std.ArrayList(c.struct_pollfd) = .empty;
     defer fds.deinit(allocator);
     event_loop: while (app.panes.items.len > 0) {
-        const before_poll = try sys.monotonicMilliseconds();
-        _ = try reload_listener.poll(allocator, 0, 0, before_poll);
+        const before = try sys.monotonicMilliseconds();
+        _ = try listener.poll(allocator, 0, 0, before);
         for (app.panes.items, 0..) |pane, index| {
-            pane.pollStartup(0, 0, before_poll) catch |err| {
-                if (app.panes.items.len == 1 or err == error.OutOfMemory) return err;
-                try app.remove(index);
-                try app.splitFailure(err);
+            if (pane.pty_eof and pane.exit_status != null and pane.closing == null) {
+                if (!try app.finishPane(index)) return;
                 continue :event_loop;
-            };
+            }
         }
         try app.closeRequested();
         if (app.panes.items.len == 0) break;
         if (app.reflow_at) |until| {
-            if (before_poll >= until) try app.finishReflow();
+            if (before >= until) try app.finishReflow();
         }
-        if (app.dirty and app.output.pending().len == 0 and before_poll >= app.next_frame) {
+        if (app.dirty and app.output.pending().len == 0 and before >= app.next_frame) {
             try app.draw();
             try app.output.flush(1, false);
         }
-        fds.clearRetainingCapacity();
-        try fds.appendSlice(allocator, &.{ .{ .fd = signals, .events = c.POLLIN, .revents = 0 }, .{ .fd = 0, .events = if (app.focused.input.pending().len < protocol.max_queue - 32768) c.POLLIN else 0, .revents = 0 }, .{ .fd = 1, .events = if (app.output.pending().len > 0) c.POLLOUT else 0, .revents = 0 } });
-        for (app.panes.items) |pane| try fds.appendSlice(allocator, &.{
-            .{ .fd = pane.fd, .events = (if (app.output.pending().len < protocol.max_queue - 32768) @as(c_short, c.POLLIN) else 0) | (if (pane.starting == null and !pane.options_pending and pane.input.pending().len > 0) @as(c_short, c.POLLOUT) else 0), .revents = 0 },
-            .{ .fd = pane.listener, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = pane.control orelse -1, .events = @as(c_short, c.POLLIN) | (if (pane.options_pending) @as(c_short, c.POLLOUT) else 0), .revents = 0 },
-            .{ .fd = if (pane.closing) |request| request.fd else -1, .events = @as(c_short, c.POLLIN) | (if (pane.closing != null and pane.closing.?.input.pending().len > 0) @as(c_short, c.POLLOUT) else 0), .revents = 0 },
-            .{ .fd = if (pane.directory_request) |request| request.fd else -1, .events = @as(c_short, c.POLLIN) | (if (pane.directory_request != null and pane.directory_request.?.output.pending().len > 0) @as(c_short, c.POLLOUT) else 0), .revents = 0 },
-            .{ .fd = if (pane.starting) |startup| startup.fd else -1, .events = c.POLLIN, .revents = 0 },
-        });
-        const reload_index = fds.items.len;
-        try fds.appendSlice(allocator, &.{
-            .{ .fd = reload_listener.fd, .events = if (reload_listener.request == null) c.POLLIN else 0, .revents = 0 },
-            .{ .fd = if (reload_listener.request) |request| request.fd else -1, .events = if (reload_listener.request != null and reload_listener.request.?.reply != null) c.POLLOUT else c.POLLIN, .revents = 0 },
-        });
+        try fds.resize(allocator, WorkspaceFds.len + app.panes.items.len * PaneFds.len);
+        const deadline = preparePoll(app, signals, fds.items);
+        try deadline.poll(fds.items, "poll(workspace)");
         const now = try sys.monotonicMilliseconds();
-        var deadline = app.keys.deadline;
-        if (app.reflow_at) |until| deadline = @min(deadline orelse until, until);
-        if (reload_listener.request) |request| deadline = @min(deadline orelse request.deadline, request.deadline);
-        if (app.dirty and app.output.pending().len == 0) deadline = @min(deadline orelse app.next_frame, app.next_frame);
-        for (app.panes.items) |pane| {
-            if (pane.directory_request) |request| deadline = @min(deadline orelse request.deadline, request.deadline);
-            if (pane.starting) |startup| deadline = @min(deadline orelse startup.deadline, startup.deadline);
+        const events: WorkspaceFds = .{ .values = fds.items[0..WorkspaceFds.len].* };
+        try updateTimers(app, now);
+        if (events.get(.signals).revents & c.POLLIN != 0 and !try processSignals(app, signals)) return;
+        if (events.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return;
+        if (events.get(.output).revents & c.POLLOUT != 0) try app.output.flush(1, false);
+        if (try listener.poll(allocator, events.get(.listener).revents, events.get(.reload).revents, now)) try app.reloadConfiguration();
+        for (0..app.panes.items.len) |index| {
+            const group: PaneFds = .{ .values = paneFds(fds.items, index).* };
+            if (try processPane(app, index, group, now) == .removed) continue :event_loop;
         }
-        for (app.panes.items) |pane| if (pane.hold_until) |until| {
-            deadline = @min(deadline orelse until, until);
-        };
-        if (app.selection_drag) |drag| if (drag.pane) |pane| if (pane.selection.deadline) |until| {
-            deadline = @min(deadline orelse until, until);
-        };
-        const timeout: c_int = if (deadline) |value| @intCast(@max(0, value - now)) else -1;
-        const count = c.poll(fds.items.ptr, @intCast(fds.items.len), timeout);
-        if (count < 0 and c.__errno_location().* == c.EINTR) continue;
-        _ = try sys.check(count, "poll(workspace)");
-        const after_poll = try sys.monotonicMilliseconds();
-        if (app.selection_drag) |drag| if (drag.pane) |pane| if (pane.selection.deadline) |until| {
-            if (after_poll >= until) {
-                try pane.selection.tick(&pane.term, after_poll);
-                pane.render_pending = true;
-                app.dirty = true;
-            }
-        };
-        for (app.panes.items) |pane| if (pane.hold_until) |until| {
-            if (after_poll >= until) {
-                pane.hold_until = null;
-                pane.render_pending = true;
-                if (app.visible(pane)) app.dirty = true;
-            }
-        };
-        if (fds.items[1].revents & c.POLLIN == 0 or app.confirmation != null) if (app.keys.deadline) |until| if (after_poll >= until) {
+        // 快捷键可能创建窗格。处理完这一轮所有描述符后再允许布局变化。
+        const input = events.get(.input);
+        if (input.revents & c.POLLIN == 0 or app.confirmation != null) if (app.keys.deadline) |until| if (now >= until) {
             try app.input(app.keys.expire());
         };
-        if (count == 0) continue;
-        if (fds.items[0].revents & c.POLLIN != 0) {
-            var info: c.struct_signalfd_siginfo = undefined;
-            while ((try sys.read(signals, std.mem.asBytes(&info))) != null) {
-                if (info.ssi_signo == c.SIGWINCH) {
-                    app.size = try sys.Size.onResize(0) orelse continue;
-                    app.cancelResize();
-                    app.cancelSelection();
-                    try app.geometry.fit(app.size, app.geometry.gap);
-                    var writer: std.Io.Writer.Allocating = .init(allocator);
-                    defer writer.deinit();
-                    try app.vx.resize(allocator, &writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
-                    try app.output.append(allocator, writer.written());
-                    try app.arrange();
-                } else if (info.ssi_signo == c.SIGCHLD) {
-                    while (true) {
-                        var status: c_int = undefined;
-                        const pid = c.waitpid(-1, &status, c.WNOHANG);
-                        if (pid < 0) switch (c.__errno_location().*) {
-                            c.EINTR => continue,
-                            c.ECHILD => break,
-                            else => return sys.failure("waitpid(workspace children)"),
-                        };
-                        if (pid == 0) break;
-                        for (app.panes.items) |pane| {
-                            if (pane.pid != pid) continue;
-                            try pane.childExited(status);
-                            break;
-                        }
-                    }
-                } else return;
-            }
-        }
-        if (fds.items[2].revents & c.POLLOUT != 0) try app.output.flush(1, false);
-        if (fds.items[2].revents & (c.POLLHUP | c.POLLERR) != 0) return;
-        if (try reload_listener.poll(allocator, fds.items[reload_index].revents, fds.items[reload_index + 1].revents, after_poll)) try app.reloadConfiguration();
-        var removed = false;
-        for (app.panes.items, 0..) |pane, index| {
-            const events = fds.items[3 + index * 6 ..][0..6];
-            pane.pollStartup(events[4].revents, events[5].revents, after_poll) catch |err| {
-                if (app.panes.items.len == 1 or err == error.OutOfMemory) return err;
-                try app.remove(index);
-                try app.splitFailure(err);
-                removed = true;
-                break;
-            };
-            if (events[1].revents & c.POLLIN != 0) {
-                const fd = try sys.check(c.accept4(pane.listener, null, null, c.SOCK_CLOEXEC | c.SOCK_NONBLOCK), "accept(pane)");
-                const peer = try config.peer(fd);
-                if (peer.uid != c.getuid()) {
-                    sys.close(fd);
-                    return error.UnsafePaneClient;
-                }
-                if (pane.control) |previous| sys.close(previous);
-                app.cancelConfirmation(pane);
-                pane.control = fd;
-                pane.options_pending = false;
-            }
-            if (events[2].revents & (c.POLLIN | c.POLLHUP) != 0) {
-                var buffer: [8192]u8 = undefined;
-                if (try sys.read(pane.control.?, &buffer)) |n| {
-                    app.cancelConfirmation(pane);
-                    if (pane.attached) |state| state.deinit();
-                    pane.attached = null;
-                    if (n == 0) {
-                        sys.close(pane.control.?);
-                        pane.control = null;
-                        pane.options_pending = false;
-                        pane.detaching = false;
-                    } else {
-                        pane.attached = try std.json.parseFromSlice(context.State, allocator, buffer[0..n], .{ .allocate = .alloc_always });
-                        if (app.configuration_packet != null and pane.attached.?.value.reloadable) {
-                            pane.attached.?.value.detach = app.keys.bindings.detach;
-                            pane.options_pending = true;
-                        }
-                    }
-                    if (app.visible(pane)) app.dirty = true;
-                }
-            }
-            if (pane.control != null and events[2].revents & c.POLLOUT != 0) try pane.flushOptions();
-            if (pane.closing) |*request| {
-                if (events[3].revents & c.POLLOUT != 0) try request.input.flush(request.fd, true);
-                if (events[3].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
-                    const alive = try request.reader.receive(allocator, request.fd);
-                    var complete = false;
-                    while (try request.reader.next()) |reply| {
-                        switch (reply.tag) {
-                            .ok => {
-                                if (reply.payload.len != 0) return error.InvalidMessage;
-                                complete = true;
-                            },
-                            .failure => {
-                                if (!std.mem.eql(u8, reply.payload, "SessionNotFound")) return error.SessionCloseFailed;
-                                complete = true;
-                            },
-                            else => return error.InvalidMessage,
-                        }
-                    }
-                    if (complete) {
-                        try app.remove(index);
-                        removed = true;
-                        break;
-                    }
-                    if (!alive) return error.ConnectionClosed;
-                }
-            }
-            if (!pane.options_pending and events[0].revents & c.POLLOUT != 0) try pane.input.flush(pane.fd, false);
-            if (events[0].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
-                var buffer: [16384]u8 = undefined;
-                if (try sys.readPty(pane.fd, &buffer)) |n| {
-                    // 初始会话退出时，新启动的 shell 也要继承当前窗格尺寸。
-                    if (pane.reflow_pending) try app.finishReflow();
-                    if (n == 0) {
-                        app.cancelConfirmation(pane);
-                        if (pane.exit_status == null) {
-                            var status: c_int = undefined;
-                            _ = try sys.check(c.waitpid(pane.pid, &status, 0), "waitpid(pane)");
-                            try pane.childExited(status);
-                        }
-                        const status = pane.exit_status.?;
-                        sys.close(pane.fd);
-                        pane.fd = -1;
-                        if (pane.closing != null) continue;
-                        if (pane.close_requested) {
-                            try app.remove(index);
-                            removed = true;
-                            break;
-                        }
-                        if (app.panes.items.len == 1) {
-                            if (pane.initial and status == 0) {
-                                // 连接退出时已将原画面移入历史，保留该画面供外层终端显示。
-                                pane.term.screens.active.scroll(.{ .delta_row = -@as(isize, pane.term.rows) });
-                                pane.render_pending = true;
-                            }
-                            if (status != 0) return error.RequestFailed;
-                            return;
-                        }
-                        if (pane.initial) {
-                            pane.initial = false;
-                            if (pane.attached) |state| state.deinit();
-                            pane.attached = null;
-                            pane.spawn(null, try sys.monotonicMilliseconds() + 2000) catch |err| {
-                                if (err == error.OutOfMemory) return err;
-                                try app.remove(index);
-                                try app.splitFailure(err);
-                                removed = true;
-                            };
-                        } else {
-                            try app.remove(index);
-                            removed = true;
-                        }
-                        app.dirty = true;
-                        break;
-                    }
-                    pane.stream.nextSlice(buffer[0..n]);
-                    if (pane.response_error) |err| {
-                        if (err != error.TerminalResponseOverflow or app.panes.items.len == 1) return err;
-                        var message: [96]u8 = undefined;
-                        try app.message(try std.fmt.bufPrint(&message, "Pane {d} closed: TerminalResponseOverflow.", .{pane.number}));
-                        try app.remove(index);
-                        removed = true;
-                        break;
-                    }
-                    pane.render_pending = true;
-                    if (pane.stream.handler.semantic_failure) return error.TerminalStateFailure;
-                    if (app.visible(pane)) app.dirty = true;
-                    if (pane.awaiting_input_output and pane.hold_until == null) {
-                        if (pane == app.focused) app.next_frame = 0;
-                        pane.awaiting_input_output = false;
-                    }
-                }
-            }
-        }
         // 重排历史期间可能已有新的鼠标坐标到达，绘制前再检查一次非阻塞输入。
-        const input = fds.items[1];
-        if (!removed and (input.revents & (c.POLLIN | c.POLLHUP) != 0 or
-            (app.resize_drag != null and input.events & c.POLLIN != 0)))
-        {
+        if (input.revents & (c.POLLIN | c.POLLHUP) != 0 or (app.resize_drag != null and input.events & c.POLLIN != 0)) {
             if (!try app.readInput(try sys.monotonicMilliseconds())) return;
         }
     }

@@ -255,41 +255,34 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        var pollfds = [_]c.struct_pollfd{
-            .{ .fd = if (connected and !detaching and prepared == null) 0 else -1, .events = if (input.pending().len < protocol.max_queue - keyboard.Input.read_size * 2 - 16) c.POLLIN else 0, .revents = 0 },
-            .{ .fd = if (connected) fd else -1, .events = @as(c_short, if (output.pending().len < protocol.max_queue - protocol.max_payload - 8) c.POLLIN else 0) | @as(c_short, if (input.pending().len > 0) c.POLLOUT else 0), .revents = 0 },
-            .{ .fd = signal, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = if (output.pending().len > 0) 1 else -1, .events = c.POLLOUT, .revents = 0 },
-            .{ .fd = if (reloadable) pane.? else -1, .events = c.POLLIN, .revents = 0 },
-        };
-        var timeout: c_int = if (prepared != null) blk: {
-            const remaining = switch_deadline - try sys.monotonicMilliseconds();
-            if (remaining <= 0) return error.SwitchTimeout;
-            break :blk @intCast(remaining);
-        } else if (connected) -1 else 100;
-        if (connected) {
-            if (keys.deadline) |deadline| {
-                const remaining: c_int = @intCast(@max(0, deadline - try sys.monotonicMilliseconds()));
-                timeout = if (timeout < 0) remaining else @min(timeout, remaining);
-            }
+        const Fds = std.enums.EnumArray(enum { input, server, signal, output, options }, c.struct_pollfd);
+        var pollfds = Fds.init(.{
+            .input = if (connected and !detaching and prepared == null)
+                sys.pollFd(0, input.pending().len < protocol.max_queue - keyboard.Input.read_size * 2 - 16, false)
+            else
+                sys.inactive,
+            .server = if (connected)
+                sys.pollFd(fd, output.pending().len < protocol.max_queue - protocol.max_payload - 8, input.pending().len > 0)
+            else
+                sys.inactive,
+            .signal = sys.pollFd(signal, true, false),
+            .output = if (output.pending().len > 0) sys.pollFd(1, false, true) else sys.inactive,
+            .options = if (reloadable) sys.pollFd(pane.?, true, false) else sys.inactive,
+        });
+        var deadline: sys.Deadline = .{};
+        const now = try sys.monotonicMilliseconds();
+        if (prepared != null) {
+            if (now >= switch_deadline) return error.SwitchTimeout;
+            deadline.include(switch_deadline);
         }
+        if (connected) deadline.include(keys.deadline) else deadline.include(now + 100);
         if (viewer) |*view| {
-            if (view.dirty and output.pending().len == 0) {
-                const remaining: c_int = @intCast(@max(0, view.frameDeadline() - try sys.monotonicMilliseconds()));
-                timeout = if (timeout < 0) remaining else @min(timeout, remaining);
-            }
+            if (view.dirty and output.pending().len == 0) deadline.include(view.frameDeadline());
         }
-        const count = c.poll(&pollfds, pollfds.len, timeout);
-        if (count < 0) {
-            if (c.__errno_location().* == c.EINTR) continue;
-            return sys.failure("poll(client)");
-        }
-        if (count == 0) {
-            if (connected and keys.deadline != null) continue;
-            if (viewer != null and viewer.?.dirty and output.pending().len == 0) continue;
-            return if (prepared != null) error.SwitchTimeout else error.TerminalOutputBlocked;
-        }
-        if (pollfds[2].revents & c.POLLIN != 0) {
+        try deadline.poll(&pollfds.values, "poll(client)");
+        if (!connected and output.pending().len > 0 and pollfds.get(.output).revents == 0 and
+            try sys.monotonicMilliseconds() >= now + 100) return error.TerminalOutputBlocked;
+        if (pollfds.get(.signal).revents & c.POLLIN != 0) {
             var info: c.struct_signalfd_siginfo = undefined;
             while ((try sys.read(signal, std.mem.asBytes(&info))) != null) {
                 if (info.ssi_signo == c.SIGWINCH) {
@@ -302,7 +295,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 } else return;
             }
         }
-        if (reloadable and (pollfds[4].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0 or pollfds[0].revents & c.POLLIN != 0)) {
+        if (reloadable and (pollfds.get(.options).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0 or pollfds.get(.input).revents & c.POLLIN != 0)) {
             var buffer: [8192]u8 = undefined;
             while (try sys.read(pane.?, &buffer)) |n| {
                 if (n == 0) return;
@@ -316,19 +309,20 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        if (pollfds[0].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
+        if (pollfds.get(.input).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
             var buffer: [keyboard.Input.read_size]u8 = undefined;
             if (try sys.readPty(0, &buffer)) |n| {
                 if (n == 0) return;
-                const now = try sys.monotonicMilliseconds();
+                const received = try sys.monotonicMilliseconds();
                 if (viewer) |*view| {
-                    for (buffer[0..n]) |byte| {
-                        const result = try keys.feed(&.{byte}, now);
+                    var remaining: []const u8 = buffer[0..n];
+                    while (remaining.len > 0) {
+                        const result = try keys.nextEvent(&remaining, received);
                         if (closeReadOnly(bindings, result)) return;
                         try view.input(result, bindings, &output);
                     }
                 } else {
-                    const result = try keys.feed(buffer[0..n], now);
+                    const result = try keys.feed(buffer[0..n], received);
                     if (result.bytes.len != 0) try input.message(allocator, .input, result.bytes);
                     if (result.action) |action| {
                         switch (action) {
@@ -340,7 +334,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        if (pollfds[1].revents & c.POLLIN != 0) {
+        if (pollfds.get(.server).revents & c.POLLIN != 0) {
             connected = reader.receive(allocator, fd) catch |err| switch (err) {
                 error.ConnectionClosed => false,
                 else => return err,
@@ -417,18 +411,18 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        if (pollfds[1].revents & c.POLLOUT != 0) {
+        if (pollfds.get(.server).revents & c.POLLOUT != 0) {
             input.flush(fd, true) catch |err| switch (err) {
                 error.ConnectionClosed => connected = false,
                 else => return err,
             };
         }
         if (detaching and input.pending().len == 0) return;
-        if (pollfds[3].revents & c.POLLOUT != 0) try output.flush(1, false);
-        if (pollfds[3].revents & (c.POLLHUP | c.POLLERR) != 0) return;
-        if (pollfds[1].revents & c.POLLERR != 0) connected = false;
+        if (pollfds.get(.output).revents & c.POLLOUT != 0) try output.flush(1, false);
+        if (pollfds.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return;
+        if (pollfds.get(.server).revents & c.POLLERR != 0) connected = false;
         // POLLHUP 可以和未读取的数据同时到达，继续读取直到取得 EOF。
-        if (pollfds[1].revents & c.POLLHUP != 0 and pollfds[1].revents & c.POLLIN == 0) connected = false;
+        if (pollfds.get(.server).revents & c.POLLHUP != 0 and pollfds.get(.server).revents & c.POLLIN == 0) connected = false;
     }
 }
 

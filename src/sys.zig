@@ -46,6 +46,37 @@ pub fn monotonicMilliseconds() !i64 {
     return time.sec * 1000 + @divTrunc(time.nsec, 1_000_000);
 }
 
+pub const inactive = pollFd(-1, false, false);
+
+pub fn pollFd(fd: c_int, readable: bool, writable: bool) c.struct_pollfd {
+    const input: c_short = if (readable) c.POLLIN else 0;
+    const output: c_short = if (writable) c.POLLOUT else 0;
+    return .{ .fd = fd, .events = input | output, .revents = 0 };
+}
+
+pub const Deadline = struct {
+    at: ?i64 = null,
+
+    pub fn include(self: *Deadline, candidate: ?i64) void {
+        const value = candidate orelse return;
+        self.at = @min(self.at orelse value, value);
+    }
+
+    pub fn timeout(self: Deadline, now: i64) c_int {
+        const at = self.at orelse return -1;
+        return @intCast(std.math.clamp(at - now, 0, std.math.maxInt(c_int)));
+    }
+
+    pub fn poll(self: Deadline, fds: []c.struct_pollfd, operation: []const u8) !void {
+        while (true) {
+            const result = c.poll(fds.ptr, @intCast(fds.len), self.timeout(try monotonicMilliseconds()));
+            if (result < 0 and c.__errno_location().* == c.EINTR) continue;
+            _ = try check(result, operation);
+            return;
+        }
+    }
+};
+
 pub fn socketTimeout(fd: c_int, milliseconds: u32) !void {
     const timeout: c.struct_timeval = .{ .tv_sec = milliseconds / 1000, .tv_usec = (milliseconds % 1000) * 1000 };
     for ([_]c_int{ c.SO_RCVTIMEO, c.SO_SNDTIMEO }) |option| {

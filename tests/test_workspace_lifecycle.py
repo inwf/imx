@@ -6,6 +6,7 @@ import subprocess
 import termios
 import time
 
+import psutil
 import pytest
 
 from test_panes import PaneTerminal
@@ -49,3 +50,44 @@ def test_temporary_invalid_resize_preserves_workspace(sessions, rows, cols):
     terminal.command("stty size", "right-size", "30 58\n")
     terminal.focus(0)
     terminal.command("stty size", "left-size", "30 58\n")
+
+
+def test_early_pty_eof_does_not_block_other_panes(sessions):
+    terminal = PaneTerminal(sessions, name=None)
+    terminal.split()
+    terminal.visible("1: shell")
+    marker = sessions.path / "waiting"
+    terminal.child.sendline("exec sh -c 'echo $$ >waiting; exec sleep 30' </dev/null >/dev/null 2>&1")
+    terminal.wait(lambda: marker.exists() and marker.read_text().strip().isdigit())
+    process = psutil.Process(int(marker.read_text()))
+    try:
+        sessions.wait(lambda: process.name() == "sleep")
+        terminal.child.send("\x1b0printf responsive >result\r")
+        sessions.wait(lambda: (sessions.path / "result").exists(), timeout=2)
+        assert (sessions.path / "result").read_text() == "responsive"
+    finally:
+        if process.is_running():
+            process.terminate()
+    terminal.wait(lambda: "1: shell" not in terminal.screen.display[0])
+    terminal.command("stty size", "remaining-size", "28 98\n")
+
+
+def test_session_close_does_not_wait_for_startup_lock(sessions):
+    terminal = PaneTerminal(sessions)
+    with (sessions.runtime / "session-dev.lock").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        terminal.child.send("\x1bw")
+        terminal.child.expect_screen("Terminate session dev and its programs?", timeout=1.5)
+        terminal.child.send("\x1b[27u")
+        terminal.child.wait_screen(lambda: "Terminate session" not in terminal.child.screen.display[-1])
+    terminal.command("printf alive", "result", "alive")
+
+
+def test_expired_escape_can_create_a_pane(sessions):
+    config = sessions.home / ".config/imx/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[keybindings]\nsplit_right = { key = 'Escape' }\n")
+    terminal = PaneTerminal(sessions, name=None)
+    terminal.child.send("\x1b")
+    terminal.visible("1: shell")
+    terminal.command("printf ready", "result", "ready")

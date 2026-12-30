@@ -122,6 +122,11 @@ pub const Queue = struct {
         self.bytes.deinit(allocator);
     }
 
+    pub fn clear(self: *Queue) void {
+        self.bytes.clearRetainingCapacity();
+        self.offset = 0;
+    }
+
     pub fn pending(self: *const Queue) []const u8 {
         return self.bytes.items[self.offset..];
     }
@@ -146,10 +151,7 @@ pub const Queue = struct {
     pub fn flush(self: *Queue, fd: c_int, socket: bool) !void {
         if (self.pending().len == 0) return;
         self.offset += try sys.write(fd, self.pending(), socket);
-        if (self.offset == self.bytes.items.len) {
-            self.bytes.clearRetainingCapacity();
-            self.offset = 0;
-        }
+        if (self.offset == self.bytes.items.len) self.clear();
     }
 };
 

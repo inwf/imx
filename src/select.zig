@@ -459,33 +459,31 @@ const Selector = struct {
                 if (self.dirty and now >= (self.next_draw orelse now)) try self.draw();
                 if (self.previewRect() != null) if (self.next_request) |deadline| if (now >= deadline) try self.requestPreview();
             }
-            var deadline = self.keys.deadline;
-            if (self.output.pending().len == 0 and self.dirty) if (self.next_draw) |value| {
-                deadline = @min(deadline orelse value, value);
-            };
-            for (self.directories) |directory| if (directory.deadline) |value| {
-                deadline = @min(deadline orelse value, value);
-            };
-            if (self.initial_deadline) |value| deadline = @min(deadline orelse value, value);
-            if (self.output.pending().len == 0 and self.previewRect() != null) if (self.next_request) |value| {
-                deadline = @min(deadline orelse value, value);
-            };
-            try self.pollfds.resize(self.allocator, 5 + self.directories.len);
-            const fds = self.pollfds.items;
-            fds[0..5].* = .{
-                .{ .fd = 0, .events = c.POLLIN, .revents = 0 },
-                .{ .fd = 1, .events = if (self.output.pending().len > 0) c.POLLOUT else 0, .revents = 0 },
-                .{ .fd = signal, .events = c.POLLIN, .revents = 0 },
-                .{ .fd = changes, .events = c.POLLIN, .revents = 0 },
-                .{ .fd = self.fd, .events = @as(c_short, c.POLLIN) | @as(c_short, if (self.request.pending().len > 0) c.POLLOUT else 0), .revents = 0 },
-            };
-            for (self.directories, fds[5..]) |directory, *event| {
-                event.* = if (directory.query) |query| query.pollEvent() else .{ .fd = -1, .events = 0, .revents = 0 };
+            var deadline: sys.Deadline = .{};
+            deadline.include(self.keys.deadline);
+            deadline.include(self.initial_deadline);
+            if (self.output.pending().len == 0) {
+                if (self.dirty) deadline.include(self.next_draw);
+                if (self.previewRect() != null) deadline.include(self.next_request);
             }
-            const count = c.poll(fds.ptr, @intCast(fds.len), if (deadline) |value| @intCast(@max(0, value - now)) else -1);
-            if (count < 0 and c.__errno_location().* == c.EINTR) continue;
-            _ = try sys.check(count, "poll(select)");
-            if (fds[2].revents & c.POLLIN != 0) {
+            const Fds = std.enums.EnumArray(enum { input, output, signal, changes, preview }, c.struct_pollfd);
+            try self.pollfds.resize(self.allocator, Fds.len + self.directories.len);
+            const fds = self.pollfds.items;
+            const shared = Fds.init(.{
+                .input = sys.pollFd(0, true, false),
+                .output = sys.pollFd(1, false, self.output.pending().len > 0),
+                .signal = sys.pollFd(signal, true, false),
+                .changes = sys.pollFd(changes, true, false),
+                .preview = sys.pollFd(self.fd, true, self.request.pending().len > 0),
+            });
+            fds[0..Fds.len].* = shared.values;
+            for (self.directories, fds[Fds.len..]) |directory, *event| {
+                deadline.include(directory.deadline);
+                event.* = if (directory.query) |query| query.pollEvent() else sys.inactive;
+            }
+            try deadline.poll(fds, "poll(select)");
+            const ready: Fds = .{ .values = fds[0..Fds.len].* };
+            if (ready.get(.signal).revents & c.POLLIN != 0) {
                 var info: c.struct_signalfd_siginfo = undefined;
                 while ((try sys.read(signal, std.mem.asBytes(&info))) != null) {
                     if (info.ssi_signo != c.SIGWINCH) return null;
@@ -493,17 +491,19 @@ const Selector = struct {
                 }
                 continue;
             }
-            if (fds[3].revents & c.POLLIN != 0) {
+            if (ready.get(.changes).revents & c.POLLIN != 0) {
                 var buffer: [4096]u8 = undefined;
                 while ((try sys.read(changes, &buffer)) != null) {}
                 try self.refresh();
                 continue;
             }
-            if (fds[0].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
+            if (ready.get(.input).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
                 var buffer: [keyboard.Input.read_size]u8 = undefined;
                 if (try sys.readPty(0, &buffer)) |n| {
                     if (n == 0) return null;
-                    for (buffer[0..n]) |byte| switch (try self.input(try self.keys.feed(&.{byte}, try sys.monotonicMilliseconds()))) {
+                    var remaining: []const u8 = buffer[0..n];
+                    const received = try sys.monotonicMilliseconds();
+                    while (remaining.len > 0) switch (try self.input(try self.keys.nextEvent(&remaining, received))) {
                         .waiting => {},
                         .cancel => return null,
                         .attach => return try self.allocator.dupe(u8, self.selectedName().?),
@@ -511,11 +511,11 @@ const Selector = struct {
                 }
                 continue;
             }
-            for (self.directories, fds[5..]) |*directory, event| {
+            for (self.directories, fds[Fds.len..]) |*directory, event| {
                 if (directory.query) |*query| try query.update(self.allocator, event);
             }
-            if (fds[4].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) try self.receive();
-            if (self.fd >= 0 and fds[4].revents & c.POLLOUT != 0) self.request.flush(self.fd, true) catch |err| switch (err) {
+            if (ready.get(.preview).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) try self.receive();
+            if (self.fd >= 0 and ready.get(.preview).revents & c.POLLOUT != 0) self.request.flush(self.fd, true) catch |err| switch (err) {
                 error.ConnectionClosed => {
                     self.disconnect();
                     self.message = "Session disconnected.";
@@ -524,8 +524,8 @@ const Selector = struct {
                 },
                 else => return err,
             };
-            if (fds[1].revents & c.POLLOUT != 0) try self.output.flush(1, false);
-            if (fds[1].revents & (c.POLLHUP | c.POLLERR) != 0) return null;
+            if (ready.get(.output).revents & c.POLLOUT != 0) try self.output.flush(1, false);
+            if (ready.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return null;
         }
     }
 };
