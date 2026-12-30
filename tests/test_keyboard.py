@@ -304,10 +304,12 @@ def test_large_paste_waits_for_a_busy_foreground_program(sessions, name):
     assert path.read_bytes() == data
 
 
-def test_detach_drains_paste_queued_while_program_is_busy(sessions):
+@pytest.mark.parametrize("output_bytes", [0, 512 * 1024], ids=["read-first", "write-first"])
+def test_detach_drains_paste_queued_while_program_is_busy(sessions, output_bytes):
     child = sessions.spawn()
     child.sendline("stty raw -echo; printf '\\033[?2004hPASTE_READY'; "
-                   "while [[ ! -e drain ]]; do sleep 0.01; done; exec cat >received")
+                   "while [[ ! -e drain ]]; do sleep 0.01; done; "
+                   f"printf '%*s' {output_bytes} ''; exec cat >received")
     child.expect_screen("PASTE_READY")
     # 超过后台暂停读取的阈值，且剩余部分可以放进套接字缓冲区。
     packet = "\x1b[200~" + "x" * (160 * 1024) + "\x1b[201~"
@@ -318,5 +320,7 @@ def test_detach_drains_paste_queued_while_program_is_busy(sessions):
         (sessions.path / "drain").touch()
     dest = sessions.path / "received"
     sessions.wait(lambda: dest.exists() and dest.stat().st_size >= len(packet))
-    assert dest.read_bytes() == packet.encode()
+    received = dest.read_bytes()
+    assert received.endswith(b"\x1b[201~")
+    assert received == packet.encode()
     sessions.wait(lambda: sessions.sessions()[0]["CLIENTS"] == "0")

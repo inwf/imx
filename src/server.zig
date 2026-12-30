@@ -80,6 +80,7 @@ const Client = struct {
     history_reader: ?HistoryReader = null,
     preview_frame: preview.Frame = .{},
     closing: bool = false,
+    hung_up: bool = false,
     supports_switch: bool = false,
     supports_rename: bool = false,
     supports_readonly: bool = false,
@@ -168,7 +169,8 @@ const Server = struct {
     }
 
     fn updateClient(self: *Server, client: *Client) !void {
-        try self.watch(c.EPOLL_CTL_MOD, client.fd, client.id, client.canRead(), client.output.pending().len > 0 or client.live.pending().len > 0 or client.snapshot != null or client.closing);
+        const writable = !client.hung_up and (client.output.pending().len > 0 or client.live.pending().len > 0 or client.snapshot != null or client.closing);
+        try self.watch(c.EPOLL_CTL_MOD, client.fd, client.id, client.canRead(), writable);
     }
 
     fn updateSession(self: *Server, session: *Session) !void {
@@ -255,7 +257,7 @@ const Server = struct {
         var index: usize = 0;
         while (index < session.clients.items.len) {
             const client = session.clients.items[index];
-            if (client.read_only) {
+            if (client.read_only and !client.hung_up) {
                 // 尺寸通知与后续程序输出共用有序队列。
                 client.live.message(self.allocator, .resize, &size.encode()) catch |err| switch (err) {
                     error.SlowClient => {
@@ -366,6 +368,7 @@ const Server = struct {
     }
 
     fn respond(self: *Server, client: *Client, tag: protocol.Tag, payload: []const u8) !void {
+        if (client.hung_up) return;
         try client.output.message(self.allocator, tag, payload);
         try self.updateClient(client);
     }
@@ -519,7 +522,7 @@ const Server = struct {
                 const caller = try config.peer(client.fd);
                 if (c.getsid(caller.pid) != session.pid) return error.SwitchOutsideSession;
                 const active = session.input_client orelse session.leader orelse return error.NoAttachedClient;
-                if (active.switch_departing) return error.NoAttachedClient;
+                if (active.hung_up or active.switch_departing) return error.NoAttachedClient;
                 if (!active.supports_switch) return error.SwitchUnsupportedByClient;
                 if (active.switch_peer != null) return error.SwitchInProgress;
                 const name = try self.allocator.dupe(u8, msg.payload);
@@ -532,6 +535,7 @@ const Server = struct {
             .switch_session, .switch_readonly => {
                 if (client.session != null or client.switch_sent) return error.InvalidMessage;
                 const active = client.switch_peer orelse return error.SwitchClientDisconnected;
+                if (active.hung_up) return error.SwitchClientDisconnected;
                 if (msg.tag == .switch_readonly and !active.supports_readonly) return error.ReadOnlyUnsupportedByClient;
                 const name = client.switch_name orelse return error.InvalidMessage;
                 const fields = try protocol.Attach.decode(msg.payload);
@@ -727,8 +731,10 @@ const Server = struct {
     }
 
     fn clientEvent(self: *Server, client: *Client, events: u32) !void {
-        const hung_up = events & c.EPOLLHUP != 0;
-        if (hung_up and !client.canRead()) {
+        // 完全挂断后只排空输入。半关闭写端的客户端仍可以接收输出。
+        if (events & c.EPOLLHUP != 0) client.hung_up = true;
+        if (client.hung_up and client.closing) return self.dropClient(client);
+        if (client.hung_up and !client.canRead()) {
             // 客户端分离时可能还有输入留在内核缓冲区，等 PTY 有空间后再读到 EOF。
             var unread: c_int = 0;
             _ = try sys.check(c.ioctl(client.fd, c.FIONREAD, &unread), "ioctl(pending client input)");
@@ -736,7 +742,7 @@ const Server = struct {
             return self.dropClient(client);
         }
         // 同轮 epoll_wait 返回的另一个客户端可能已经填满了输入队列。
-        if (events & c.EPOLLIN != 0 and client.canRead()) {
+        if ((client.hung_up or events & c.EPOLLIN != 0) and client.canRead()) {
             const alive = client.reader.receive(self.allocator, client.fd) catch |err| switch (err) {
                 error.ConnectionClosed => false,
                 error.MessageTooLarge => {
@@ -768,7 +774,8 @@ const Server = struct {
                 if (client.closing) break;
             }
         }
-        if (!hung_up and events & c.EPOLLOUT != 0) {
+        if (client.hung_up) return;
+        if (events & c.EPOLLOUT != 0) {
             // 已经发送部分字节的输出必须先完成，保持切换消息的字节顺序。
             if (client.live_started) {
                 client.flushLive() catch |err| switch (err) {
@@ -809,7 +816,7 @@ const Server = struct {
             if (client.preview != null) try self.sendPreview(client);
             try self.updateClient(client);
         }
-        if (events & (c.EPOLLERR | c.EPOLLHUP | c.EPOLLRDHUP) != 0 and events & c.EPOLLIN == 0) return self.dropClient(client);
+        if (events & (c.EPOLLERR | c.EPOLLRDHUP) != 0 and events & c.EPOLLIN == 0) return self.dropClient(client);
     }
 
     fn sessionEvent(self: *Server, session: *Session, events: u32) !void {
@@ -829,6 +836,10 @@ const Server = struct {
                 var i: usize = 0;
                 while (i < session.clients.items.len) {
                     const client = session.clients.items[i];
+                    if (client.hung_up) {
+                        i += 1;
+                        continue;
+                    }
                     client.live.growForScreen(.{ .cols = session.term.cols, .rows = session.term.rows });
                     // 屏幕快照必须先发送，期间产生的输出保存在有容量限制的队列中。
                     client.live.message(self.allocator, .output, buffer[0..count]) catch |err| switch (err) {
@@ -945,7 +956,7 @@ fn deviceAttributes(_: *Handler) terminal.vt.device_attributes.Attributes {
 }
 
 fn signalClient(client: *const Client) !void {
-    if (client.session == null) return;
+    if (client.session == null or client.hung_up) return;
     const credentials = try config.peer(client.fd);
     const raw = std.os.linux.pidfd_open(credentials.pid, 0);
     switch (std.os.linux.errno(raw)) {
