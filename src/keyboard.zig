@@ -190,10 +190,11 @@ pub const Input = struct {
 
     pub fn nextEvent(self: *Input, input: *[]const u8, now: i64) !Result {
         std.debug.assert(self.report_events and input.len > 0);
+        if (self.pasting) return self.readPaste(input);
         // 后续鼠标报告已经开始，先交付单独的 Esc，下一次调用再处理这条报告。
-        if (!self.pasting and self.pending_len == 1 and self.pending[0] == 0x1b and input.*[0] == 0x1b) return self.expire();
+        if (self.pending_len == 1 and self.pending[0] == 0x1b and input.*[0] == 0x1b) return self.expire();
         // 完整的鼠标报告只需交给 Vaxis 一次。跨读取边界的报告沿用已有的输入缓冲。
-        if (self.pending_len == 0 and !self.pasting and std.mem.startsWith(u8, input.*, "\x1b[<")) {
+        if (self.pending_len == 0 and std.mem.startsWith(u8, input.*, "\x1b[<")) {
             const decoded = try self.decoder.parser.parse(input.*, null);
             if (decoded.event) |event| {
                 if (event == .mouse) {
@@ -208,12 +209,46 @@ pub const Input = struct {
         return self.feed(byte, now);
     }
 
+    // 粘贴期间只有结束标记有语义。直接交付连续字节，跨读取最多暂存标记的前五个字节。
+    fn readPaste(self: *Input, input: *[]const u8) Result {
+        const end = "\x1b[201~";
+        if (self.pending_len == 0) {
+            const count = std.mem.indexOfScalar(u8, input.*, end[0]) orelse input.len;
+            if (count > 0) {
+                const bytes = input.*[0..count];
+                input.* = input.*[count..];
+                return .{ .bytes = bytes, .action = null };
+            }
+        }
+        while (input.len > 0) {
+            if (input.*[0] != end[self.pending_len]) {
+                // 当前字节也可能是下一个标记的开头，留给下一轮。
+                return .{ .bytes = self.takePending(), .action = null };
+            }
+            self.pending[self.pending_len] = input.*[0];
+            self.pending_len += 1;
+            input.* = input.*[1..];
+            if (self.pending_len == end.len) {
+                self.pasting = false;
+                return .{ .bytes = self.takePending(), .action = null, .event = .paste_end };
+            }
+        }
+        return .{ .bytes = "", .action = null };
+    }
+
     pub fn feed(self: *Input, bytes: []const u8, now: i64) !Result {
         std.debug.assert(bytes.len <= read_size);
         self.output_len = 0;
-        for (bytes) |byte| {
+        var remaining = bytes;
+        while (remaining.len > 0) {
+            if (self.pasting) {
+                self.append(self.readPaste(&remaining).bytes);
+                continue;
+            }
+            const byte = remaining[0];
+            remaining = remaining[1..];
             const lone_escape = self.pending_len == 1 and self.pending[0] == 0x1b;
-            const control_string = !self.pasting and self.pending_len >= 2 and self.pending[0] == 0x1b and std.mem.indexOfScalar(u8, "PX]^_", self.pending[1]) != null;
+            const control_string = self.pending_len >= 2 and self.pending[0] == 0x1b and std.mem.indexOfScalar(u8, "PX]^_", self.pending[1]) != null;
             if (!control_string and self.pending_len != 0 and (byte == 0x1b or (byte < 0x20 and !lone_escape))) {
                 if (self.escapeAction()) |action| return .{ .bytes = self.output[0..self.output_len], .action = action, .shortcut = "\x1b" };
                 self.flush();
@@ -231,7 +266,7 @@ pub const Input = struct {
                     switch (event) {
                         .paste_start => self.pasting = true,
                         .paste_end => self.pasting = false,
-                        else => if (!self.pasting) {
+                        else => {
                             if (self.bindings.action(event, self.pending[0..self.pending_len])) |action| {
                                 if (self.workspace == (action != .detach)) {
                                     const shortcut = self.pending[0..self.pending_len];
@@ -242,7 +277,7 @@ pub const Input = struct {
                             }
                         },
                     }
-                    if (self.report_events and (!self.pasting or event == .paste_start)) {
+                    if (self.report_events) {
                         self.flush();
                         return .{ .bytes = self.output[0..self.output_len], .action = null, .event = event };
                     }
@@ -250,7 +285,7 @@ pub const Input = struct {
                 self.flush();
             } else if (self.pending_len == self.pending.len) self.flush();
         }
-        self.deadline = if (self.pending_len == 0) null else now + sequence_timeout_ms;
+        self.deadline = if (self.pasting or self.pending_len == 0) null else now + sequence_timeout_ms;
         return .{ .bytes = self.output[0..self.output_len], .action = null };
     }
 
@@ -346,4 +381,40 @@ test "workspace preserves mouse escape sequences inside a bracketed paste" {
     }
     try std.testing.expectEqualStrings(drag, pasted.written());
     try std.testing.expect(!keys.pasting);
+}
+
+test "paste bypasses key decoding at every read boundary, including false terminators" {
+    const start = "\x1b[200~";
+    const end = "\x1b[201~";
+    const body = "\x1bd\x1b\\中文\x1b[20\x1b[200~\x1b[201X\xff\x00\x1b";
+    const packet = start ++ body ++ end;
+    for (0..packet.len + 1) |split| {
+        var keys: Input = .{ .workspace = true, .report_events = true };
+        var client: Input = .{};
+        var forwarded: [packet.len]u8 = undefined;
+        var raw = std.Io.Writer.fixed(&forwarded);
+        var pasted: [body.len]u8 = undefined;
+        var text = std.Io.Writer.fixed(&pasted);
+        var events: usize = 0;
+        for ([_][]const u8{ packet[0..split], packet[split..] }) |chunk| {
+            const result = try client.feed(chunk, 0);
+            try std.testing.expectEqual(null, result.action);
+            try raw.writeAll(result.bytes);
+            var remaining = chunk;
+            while (remaining.len != 0) {
+                const item = try keys.nextEvent(&remaining, 0);
+                try std.testing.expectEqual(null, item.action);
+                if (item.event) |event| {
+                    try std.testing.expect(if (events == 0) event == .paste_start else event == .paste_end);
+                    events += 1;
+                } else try text.writeAll(item.bytes);
+            }
+            if (keys.pasting) try std.testing.expectEqual(null, keys.deadline);
+        }
+        try std.testing.expectEqual(2, events);
+        try std.testing.expectEqualStrings(packet, raw.buffered());
+        try std.testing.expectEqualStrings(body, text.buffered());
+        try std.testing.expect(!keys.pasting and !client.pasting);
+        try std.testing.expectEqual(Action.detach, (try client.feed("\x1b\\", 0)).action.?);
+    }
 }

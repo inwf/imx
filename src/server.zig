@@ -89,6 +89,11 @@ const Client = struct {
     switch_sent: bool = false,
     switch_departing: bool = false,
 
+    fn canRead(self: *const Client) bool {
+        const session = self.session orelse return true;
+        return self.read_only or !session.input_paused;
+    }
+
     fn flushLive(self: *Client) !void {
         const pending = self.live.pending().len;
         try self.live.flush(self.fd, true);
@@ -107,6 +112,7 @@ const Session = struct {
     term: terminal.vt.Terminal,
     stream: Stream,
     input: protocol.Queue = .{},
+    input_paused: bool = false,
     response_error: ?anyerror = null,
     clients: std.ArrayList(*Client) = .empty,
     previews: std.ArrayList(*Client) = .empty,
@@ -137,9 +143,10 @@ const Server = struct {
     sessions: std.StringHashMap(*Session),
     next_id: u64 = 3,
 
-    fn watch(self: *Server, operation: c_int, fd: c_int, id: u64, writable: bool) !void {
+    fn watch(self: *Server, operation: c_int, fd: c_int, id: u64, readable: bool, writable: bool) !void {
         var event: c.struct_epoll_event = std.mem.zeroes(c.struct_epoll_event);
-        event.events = @intCast(c.EPOLLIN | c.EPOLLRDHUP | @as(c_int, if (writable) c.EPOLLOUT else 0));
+        if (readable) event.events |= c.EPOLLIN | c.EPOLLRDHUP;
+        if (writable) event.events |= c.EPOLLOUT;
         event.data.u64 = id;
         _ = try sys.check(c.epoll_ctl(self.epoll, operation, fd, &event), "epoll_ctl");
     }
@@ -148,7 +155,7 @@ const Server = struct {
         const id = self.next_id;
         self.next_id += 1;
         try self.resources.put(id, resource);
-        try self.watch(c.EPOLL_CTL_ADD, fd, id, false);
+        try self.watch(c.EPOLL_CTL_ADD, fd, id, true, false);
         return id;
     }
 
@@ -159,11 +166,20 @@ const Server = struct {
     }
 
     fn updateClient(self: *Server, client: *Client) !void {
-        try self.watch(c.EPOLL_CTL_MOD, client.fd, client.id, client.output.pending().len > 0 or client.live.pending().len > 0 or client.snapshot != null or client.closing);
+        try self.watch(c.EPOLL_CTL_MOD, client.fd, client.id, client.canRead(), client.output.pending().len > 0 or client.live.pending().len > 0 or client.snapshot != null or client.closing);
     }
 
     fn updateSession(self: *Server, session: *Session) !void {
-        try self.watch(c.EPOLL_CTL_MOD, session.fd, session.id, session.input.pending().len > 0);
+        const pending = session.input.pending().len;
+        try self.watch(c.EPOLL_CTL_MOD, session.fd, session.id, true, pending > 0);
+        // 为下一次读取保留一个完整帧的空间。前台程序继续读取后再唤醒写入者。
+        const high_water: usize = protocol.max_queue - protocol.max_payload;
+        const paused = pending > (if (session.input_paused) high_water / 2 else high_water);
+        if (paused == session.input_paused) return;
+        session.input_paused = paused;
+        for (session.clients.items) |client| {
+            if (!client.read_only) try self.updateClient(client);
+        }
     }
 
     fn focus(self: *Server, session: *Session, focused: bool) !void {
@@ -711,7 +727,8 @@ const Server = struct {
     }
 
     fn clientEvent(self: *Server, client: *Client, events: u32) !void {
-        if (events & c.EPOLLIN != 0) {
+        // 同轮 epoll_wait 返回的另一个客户端可能已经填满了输入队列。
+        if (events & c.EPOLLIN != 0 and client.canRead()) {
             const alive = client.reader.receive(self.allocator, client.fd) catch |err| switch (err) {
                 error.ConnectionClosed => false,
                 error.MessageTooLarge => {
@@ -1121,8 +1138,8 @@ pub fn run(allocator: Allocator, io: std.Io, cfg: *const config.Config, ready_fd
     }
     try self.resources.put(1, .listener);
     try self.resources.put(2, .signal);
-    try self.watch(c.EPOLL_CTL_ADD, listener, 1, false);
-    try self.watch(c.EPOLL_CTL_ADD, signal, 2, false);
+    try self.watch(c.EPOLL_CTL_ADD, listener, 1, true, false);
+    try self.watch(c.EPOLL_CTL_ADD, signal, 2, true, false);
     try sys.writeAll(ready_fd, "R", false);
     sys.close(ready_fd);
     self.loop() catch |err| {
