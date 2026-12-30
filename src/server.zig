@@ -45,7 +45,7 @@ const HistoryReader = struct {
     header_sent: usize = 0,
 
     fn flush(self: *HistoryReader, fd: c_int) !bool {
-        const chunk = 16 * 1024;
+        const chunk = protocol.snapshot_chunk;
         const data = self.history.data;
         const end = @min(self.offset - self.offset % chunk + chunk, data.len);
         if (self.header_sent < 8) {
@@ -764,7 +764,7 @@ const Server = struct {
                         };
                         if (finished) return self.dropClient(client);
                     } else if (client.snapshot) |snapshot| {
-                        const count = @min(snapshot.len - client.snapshot_offset, 16 * 1024);
+                        const count = @min(snapshot.len - client.snapshot_offset, protocol.snapshot_chunk);
                         try client.output.message(self.allocator, .output, snapshot[client.snapshot_offset..][0..count]);
                         client.snapshot_offset += count;
                         if (client.snapshot_offset == snapshot.len) {
@@ -801,12 +801,10 @@ const Server = struct {
                 }
                 if (session.stream.handler.semantic_failure) return error.TerminalStateFailure;
                 try self.changed(session);
-                const output_limit = @max(protocol.max_queue, @as(usize, session.term.cols) * session.term.rows * 128);
                 var i: usize = 0;
                 while (i < session.clients.items.len) {
                     const client = session.clients.items[i];
-                    // 保留连接经历的最大屏幕容量，窗口缩小时也能发送完已有输出。
-                    client.live.limit = @max(client.live.limit, output_limit);
+                    client.live.growForScreen(.{ .cols = session.term.cols, .rows = session.term.rows });
                     // 屏幕快照必须先发送，期间产生的输出保存在有容量限制的队列中。
                     client.live.message(self.allocator, .output, buffer[0..count]) catch |err| switch (err) {
                         error.SlowClient => {

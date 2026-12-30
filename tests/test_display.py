@@ -140,36 +140,37 @@ def test_session_exit_returns_to_top_of_its_pane(sessions, shell, action, number
         left, top = origin(terminal, number)
         return [row[left + 1:left + width - 1] for row in terminal.screen.display[top + 1:top + height - 1]]
 
-    def cursor(number):
+    def prompt_state(number):
+        lines = contents(number)
         left, top = origin(terminal, number)
-        return terminal.screen.cursor.x - left - 1, terminal.screen.cursor.y - top - 1
-
-    def prompt_ready():
-        lines = contents(1)
-        if terminal.screen.cursor.hidden or not lines[0].strip():
-            return False
-        # Fish 清屏时会先将光标移到左上角，再移到提示符末尾。
-        x, y = cursor(1)
-        end = y * (width - 2) + x
+        cursor = terminal.screen.cursor
+        x, y = cursor.x - left - 1, cursor.y - top - 1
+        if cursor.hidden or not lines[0].strip() or not (0 <= x < width - 2 and 0 <= y < height - 2):
+            return None
         text = "".join(lines)
-        return text[:end].endswith("> ") or (x == width - 3 and text[:end + 1].endswith("> "))
+        end = y * (width - 2) + x
+        # 提示符末尾的空格填满一行时，光标可能等待换行，也可能已到下一行开头。
+        if x == width - 3 and text[:end + 1].endswith("> "):
+            end += 1
+        if not text[:end].endswith("> "):
+            return None
+        return lines, end
 
     terminal.wait(lambda: "> " in "".join(contents(1)))
     terminal.child.send("\x0c")
-    terminal.wait(prompt_ready)
-    expected_contents = contents(1)
-    expected_cursor = cursor(1)
+    terminal.wait(lambda: prompt_state(1) is not None)
+    expected = prompt_state(1)
     if number == 1:
         terminal.child.sendline("imx attach test")
         terminal.visible("1: test")
     else:
         terminal.focus(0)
-    terminal.child.sendline("printf '\\033[10;1HSESSION_BOTTOM\\n'")
+    terminal.child.sendline("printf '\\033[10;1HSESSION_%s\\n' BOTTOM")
     terminal.visible("SESSION_BOTTOM")
     if action == "shortcut":
         terminal.child.send("\x1b\\")
     else:
         terminal.child.sendline("exit" if action == "exit" else "imx detach")
     terminal.visible(f"{number}: shell")
-    terminal.wait(lambda: contents(number) == expected_contents and cursor(number) == expected_cursor)
+    terminal.wait(lambda: prompt_state(number) == expected)
     terminal.command("printf ready", "after-detach", "ready")

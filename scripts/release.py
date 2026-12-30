@@ -3,12 +3,14 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 
 from elftools.elf.elffile import ELFFile
+from markdown_it import MarkdownIt
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,23 @@ def version():
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def release_notes(changelog: str, tag: str) -> str:
+    tokens = MarkdownIt().parse(changelog)
+    headings = [i for i, token in enumerate(tokens)
+                if token.type == "heading_open" and token.tag == "h2" and token.level == 0]
+    if not headings or not tag.startswith("v") or len(tag) == 1:
+        raise ValueError("缺少版本标签或更新说明")
+    title = tokens[headings[0] + 1].content
+    if not re.fullmatch(rf"{re.escape(tag[1:])} \(\d{{4}}-\d{{2}}-\d{{2}}\)", title):
+        raise ValueError(f"更新说明的首个版本与 {tag} 不符")
+    end = headings[1] if len(headings) > 1 else len(tokens)
+    if not any(token.type == "paragraph_open" for token in tokens[headings[0]:end]):
+        raise ValueError(f"{tag} 缺少更新内容")
+    start_line = tokens[headings[0]].map[1]
+    end_line = tokens[end].map[0] if end < len(tokens) else None
+    return "\n".join(changelog.splitlines()[start_line:end_line]).strip()
 
 
 def package(prefix, architecture, output, tag):
@@ -91,11 +110,15 @@ def main():
     publish.add_argument("--tag", default="")
     state = commands.add_parser("state")
     state.add_argument("--tag", required=True)
+    notes = commands.add_parser("notes")
+    notes.add_argument("--tag", required=True)
     args = parser.parse_args()
     if args.command == "package":
         package(args.prefix, args.arch, args.output, args.tag)
     elif args.command == "assemble":
         assemble(args.directory, args.tag)
+    elif args.command == "notes":
+        print(release_notes((ROOT / "CHANGELOG.md").read_text(), args.tag))
     else:
         pages = json.load(sys.stdin)
         matches = [release for page in pages for release in page if release["tag_name"] == args.tag]

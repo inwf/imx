@@ -142,39 +142,7 @@ horizontal_gap = 2
 vertical_gap = 1
 ```
 
-```toml
-[keybindings]
-# 在当前窗格右侧创建新窗格。
-# Create a new pane to the right of the focused pane.
-split_right = { key = 'd', alt = true }
-# 在当前窗格下方创建新窗格。
-# Create a new pane below the focused pane.
-split_down = { key = 'd', alt = true, shift = true }
-# 关闭当前窗格并终止其中的会话；需要保留会话时先 detach。
-# Close the focused pane and terminate its session; detach first to keep the session running.
-close_pane = { key = 'w', alt = true }
-# 临时放大当前窗格，再次使用恢复原有布局。
-# Temporarily zoom the focused pane; repeat to restore the layout.
-zoom_pane = { key = 'z', alt = true }
-# 全选当前窗格的历史和屏幕内容。
-# Select the focused pane's history and screen content.
-select_all = { key = 'a', alt = true }
-# 复制当前窗格的选中文字。
-# Copy selected text in the focused pane.
-copy_selection = { key = 'c', alt = true }
-# 向箭头方向扩大当前窗格，将同侧边界移动一列或一行。
-# Grow the focused pane by moving the edge on the arrow's side one column or row.
-resize_left = { key = 'Left', alt = true, shift = true }
-resize_right = { key = 'Right', alt = true, shift = true }
-resize_up = { key = 'Up', alt = true, shift = true }
-resize_down = { key = 'Down', alt = true, shift = true }
-# 缩小当前窗格，将相反方向的边界沿箭头方向移动一列或一行。
-# Shrink the focused pane by moving the opposite edge one column or row in the arrow direction.
-shrink_left = { key = 'Left', alt = true, ctrl = true }
-shrink_right = { key = 'Right', alt = true, ctrl = true }
-shrink_up = { key = 'Up', alt = true, ctrl = true }
-shrink_down = { key = 'Down', alt = true, ctrl = true }
-```
+需要更换按键时，从[配置模板](../config.example.toml)的 `[keybindings]` 部分复制要修改的条目。
 
 `super` 对应 macOS 的 Command，`alt` 对应 macOS 的 Option。快捷键需要由本地终端发送给 imx，可以通过配置文件换用其他组合。修改后在当前界面执行 `imx reload`，更新全部窗格的快捷键。
 

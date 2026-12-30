@@ -3,6 +3,16 @@ const sys = @import("sys.zig");
 
 pub const max_payload = 128 * 1024;
 pub const max_queue = 256 * 1024;
+pub const snapshot_chunk = 16 * 1024;
+pub const max_output = 16 * 1024 * 1024;
+const bytes_per_cell = 128;
+
+comptime {
+    if (snapshot_chunk > max_payload) @compileError("Snapshot chunk exceeds the message limit");
+    if (sys.Size.max_cols * sys.Size.max_rows * bytes_per_cell > max_output)
+        @compileError("A full screen exceeds the output budget");
+}
+
 pub const Tag = enum(u16) { attach = 1, list = 2, cat = 3, detach = 4, kill = 5, input = 6, resize = 7, output = 8, ok = 9, failure = 10, done = 11, info = 12, switch_prepare = 13, switch_session = 14, switch_result = 15, switch_commit = 16, switch_cancel = 17, preview = 18, rename = 19, renamed = 20, detach_current = 21, attach_readonly = 22, switch_readonly = 23, preview_scroll = 24, workspace = 25 };
 pub const Rename = struct { name: []const u8, new_name: []const u8, expected_id: ?[]const u8 = null };
 pub const SessionTarget = struct { name: []const u8, expected_id: []const u8 };
@@ -103,6 +113,11 @@ pub const Queue = struct {
     offset: usize = 0,
     limit: usize = max_queue,
 
+    pub fn growForScreen(self: *Queue, size: sys.Size) void {
+        const required = @as(usize, size.cols) * size.rows * bytes_per_cell;
+        self.limit = @max(self.limit, required);
+    }
+
     pub fn deinit(self: *Queue, allocator: std.mem.Allocator) void {
         self.bytes.deinit(allocator);
     }
@@ -137,6 +152,24 @@ pub const Queue = struct {
         }
     }
 };
+
+test "live output preserves its largest screen budget and rejects overflowing frames atomically" {
+    var queue: Queue = .{};
+    defer queue.deinit(std.testing.allocator);
+    queue.growForScreen(.{ .cols = 80, .rows = 24 });
+    try std.testing.expectEqual(256 * 1024, queue.limit);
+    queue.growForScreen(.{ .cols = 100, .rows = 40 });
+    try std.testing.expectEqual(512000, queue.limit);
+    queue.growForScreen(.{ .cols = sys.Size.max_cols, .rows = sys.Size.max_rows });
+    queue.growForScreen(.{ .cols = 1, .rows = 1 });
+    try std.testing.expectEqual(max_output, queue.limit);
+    try std.testing.expectEqual(0, queue.bytes.capacity);
+
+    queue.limit = 12;
+    try queue.append(std.testing.allocator, "data");
+    try std.testing.expectError(error.SlowClient, queue.message(std.testing.allocator, .output, "x"));
+    try std.testing.expectEqualStrings("data", queue.pending());
+}
 
 test "protocol validates versions and message limits" {
     const h = header(.attach, 42);
