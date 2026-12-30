@@ -1,4 +1,5 @@
 import csv
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -147,10 +148,19 @@ class SessionEnvironment:
             return []
         return list(csv.DictReader(io.StringIO(output), delimiter="\t"))
 
-    def spawn(self, name="dev", initialize=True, rows=24, cols=80):
+    def spawn_together(self, names):
+        # 在主线程创建 PTY，所有子进程等同一把锁释放后再并发执行 imx。
+        with (self.path / "start.lock").open("a") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            prefix = ("flock", "--shared", "--no-fork", gate.name)
+            return [self.spawn(name, initialize=False, prefix=prefix) for name in names]
+
+    def spawn(self, name="dev", initialize=True, rows=24, cols=80, *, prefix=()):
+        command = [*prefix, str(self.binary)]
+        if name is not None:
+            command.extend(["attach", "--", name])
         child = ScreenProcess(
-            str(self.binary),
-            ["attach", "--", name] if name is not None else [],
+            command[0], command[1:],
             cwd=str(self.path),
             env=self.environment,
             dimensions=(rows, cols),

@@ -1,4 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
 import time
 
 import pexpect
@@ -11,14 +10,15 @@ def backends(environment):
 
 
 def test_distinct_sessions_have_independent_single_thread_backends(sessions):
-    def create(index):
-        child = sessions.spawn(f"independent-{index}")
+    names = [f"independent-{index}" for index in range(8)]
+    children = sessions.spawn_together(names)
+    for child in children:
+        child.expect_prompt()
         child.send("\x1b\\")
+    for child in children:
         child.expect(pexpect.EOF)
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(create, range(8)))
     processes = backends(sessions)
+    assert set(processes) == set(names)
     assert len({process.pid for process in processes.values()}) == 8
     assert all(process.num_threads() == 1 for process in processes.values())
     assert all(row["STATUS"] == "running" for row in sessions.sessions())
