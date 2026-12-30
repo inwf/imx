@@ -78,6 +78,35 @@ pub fn nonblocking(fd: c_int, enabled: bool) !c_int {
     return flags;
 }
 
+pub const RawTerminal = struct {
+    saved: c.struct_termios,
+    input_flags: c_int,
+    output_flags: c_int,
+
+    pub fn attributes() !c.struct_termios {
+        var saved: c.struct_termios = undefined;
+        _ = try check(c.tcgetattr(0, &saved), "tcgetattr");
+        return saved;
+    }
+
+    pub fn enter(saved: c.struct_termios) !RawTerminal {
+        var raw = saved;
+        c.cfmakeraw(&raw);
+        _ = try check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(raw)");
+        errdefer _ = c.tcsetattr(0, c.TCSANOW, &saved);
+        const input_flags = try nonblocking(0, true);
+        errdefer _ = c.fcntl(0, c.F_SETFL, input_flags);
+        return .{ .saved = saved, .input_flags = input_flags, .output_flags = try nonblocking(1, true) };
+    }
+
+    pub fn restore(self: RawTerminal) void {
+        // stdin 和 stdout 可能共享同一个打开文件描述，必须按修改的逆序恢复。
+        _ = c.fcntl(1, c.F_SETFL, self.output_flags);
+        _ = c.fcntl(0, c.F_SETFL, self.input_flags);
+        _ = c.tcsetattr(0, c.TCSANOW, &self.saved);
+    }
+};
+
 pub fn read(fd: c_int, buffer: []u8) !?usize {
     return readFd(fd, buffer, false);
 }
@@ -166,6 +195,14 @@ pub const Size = struct {
         const result: Size = .{ .rows = size.ws_row, .cols = size.ws_col };
         try result.validate();
         return result;
+    }
+
+    // 启动时严格检查尺寸。运行中遇到无效的中间尺寸，等下一次 SIGWINCH。
+    pub fn onResize(fd: c_int) !?Size {
+        return get(fd) catch |err| switch (err) {
+            error.InvalidTerminalSize => null,
+            else => return err,
+        };
     }
 
     pub fn set(self: Size, fd: c_int) !void {

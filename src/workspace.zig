@@ -782,7 +782,7 @@ const App = struct {
     }
 
     fn finishDisplay(self: *App) !void {
-        defer @import("client.zig").resetDisplay() catch {};
+        defer display.restore() catch {};
         if (self.panes.items.len == 0) return;
         self.cancelResize();
         self.cancelConfirmation(self.focused);
@@ -1295,7 +1295,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         .io = io,
         .environ = environ,
         .executable = executable[0..length],
-        .termios = undefined,
+        .termios = try sys.RawTerminal.attributes(),
         .size = try sys.Size.get(0),
         .vx = try vaxis.init(io, allocator, &environment, .{}),
         .mouse_enabled = preferences.mouse_enabled,
@@ -1321,7 +1321,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     app.initial_read_only = read_only;
     // 使用分号分隔的颜色参数，兼容 VS Code 和 Termux 等终端。
     app.vx.sgr = .legacy;
-    _ = try sys.check(c.tcgetattr(0, &app.termios), "tcgetattr(workspace)");
     const signals = try sys.signalFd(&.{ c.SIGWINCH, c.SIGCHLD, c.SIGHUP, c.SIGTERM, c.SIGINT });
     defer sys.close(signals);
     defer sys.unblockSignals() catch @panic("failed to restore workspace signals");
@@ -1332,17 +1331,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     const canvas = app.geometry.canvas();
     const initial = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, session, null);
     app.focused = initial;
-    var raw = app.termios;
-    c.cfmakeraw(&raw);
-    _ = try sys.check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(workspace)");
-    const input_flags = try sys.nonblocking(0, true);
-    const output_flags = try sys.nonblocking(1, true);
-    defer {
-        app.finishDisplay() catch {};
-        _ = c.fcntl(0, c.F_SETFL, input_flags);
-        _ = c.fcntl(1, c.F_SETFL, output_flags);
-        _ = c.tcsetattr(0, c.TCSANOW, &app.termios);
-    }
+    const raw = try sys.RawTerminal.enter(app.termios);
+    defer raw.restore();
+    defer app.finishDisplay() catch {};
     try app.output.append(allocator, display.reset ++ "\x1b[?1049h\x1b[?2004h\x1b[>4;2m\x1b[>5u");
     app.vx.state.alt_screen = true;
     try app.vx.resize(allocator, &app.frame_writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
@@ -1427,9 +1418,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
             var info: c.struct_signalfd_siginfo = undefined;
             while ((try sys.read(signals, std.mem.asBytes(&info))) != null) {
                 if (info.ssi_signo == c.SIGWINCH) {
+                    app.size = try sys.Size.onResize(0) orelse continue;
                     app.cancelResize();
                     app.cancelSelection();
-                    app.size = try sys.Size.get(0);
                     try app.geometry.fit(app.size, app.geometry.gap);
                     var writer: std.Io.Writer.Allocating = .init(allocator);
                     defer writer.deinit();

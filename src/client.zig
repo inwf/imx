@@ -205,25 +205,14 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
     const signal = try sys.signalFd(&.{ c.SIGWINCH, c.SIGTERM, c.SIGHUP, c.SIGINT });
     defer sys.close(signal);
     defer sys.unblockSignals() catch @panic("failed to restore signal mask");
-    var saved_termios: c.struct_termios = undefined;
-    _ = try sys.check(c.tcgetattr(0, &saved_termios), "tcgetattr");
-    var raw = saved_termios;
-    c.cfmakeraw(&raw);
-    _ = try sys.check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(raw)");
+    _ = try sys.nonblocking(fd, true);
+    const raw = try sys.RawTerminal.enter(try sys.RawTerminal.attributes());
     defer {
-        _ = c.tcsetattr(0, c.TCSANOW, &saved_termios);
-        resetDisplay() catch |err| {
+        const result = display.restore();
+        raw.restore();
+        result catch |err| {
             if (err != error.ConnectionClosed) std.process.exit(1);
         };
-    }
-    const stdin_flags = try sys.check(c.fcntl(0, c.F_GETFL), "fcntl(stdin)");
-    const stdout_flags = try sys.check(c.fcntl(1, c.F_GETFL), "fcntl(stdout)");
-    _ = try sys.nonblocking(0, true);
-    _ = try sys.nonblocking(1, true);
-    _ = try sys.nonblocking(fd, true);
-    defer {
-        _ = c.fcntl(1, c.F_SETFL, stdout_flags);
-        _ = c.fcntl(0, c.F_SETFL, stdin_flags);
     }
     try records.unlock();
     var input: protocol.Queue = .{};
@@ -304,10 +293,10 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
             var info: c.struct_signalfd_siginfo = undefined;
             while ((try sys.read(signal, std.mem.asBytes(&info))) != null) {
                 if (info.ssi_signo == c.SIGWINCH) {
+                    const next_size = try sys.Size.onResize(0) orelse continue;
                     if (viewer) |*view| {
-                        try view.resize(&output);
+                        try view.resize(&output, next_size);
                     } else {
-                        const next_size = try sys.Size.get(0);
                         try input.message(allocator, .resize, &next_size.encode());
                     }
                 } else return;
@@ -451,24 +440,4 @@ fn closeReadOnly(bindings: keyboard.Bindings, result: keyboard.Input.Result) boo
     if (bindings.select_all.matches(key, result.bytes) or bindings.copy_selection.matches(key, result.bytes)) return false;
     return key.matchExact('q', .{}) or key.matchExact(vaxis.Key.escape, .{}) or
         bindings.close_pane.matches(key, result.bytes);
-}
-
-pub fn resetDisplay() !void {
-    var buffer: [2048]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try display.finish(&writer, try sys.Size.get(0));
-    const flags = try sys.nonblocking(1, true);
-    defer _ = c.fcntl(1, c.F_SETFL, flags);
-    const bytes = writer.buffered();
-    var offset: usize = 0;
-    const deadline = try sys.monotonicMilliseconds() + 100;
-    while (offset < bytes.len) {
-        offset += try sys.write(1, bytes[offset..], false);
-        if (offset == bytes.len) break;
-        const remaining = deadline - try sys.monotonicMilliseconds();
-        if (remaining <= 0) return error.TerminalCleanupBlocked;
-        var pollfd: c.struct_pollfd = .{ .fd = 1, .events = c.POLLOUT, .revents = 0 };
-        if (c.poll(&pollfd, 1, @intCast(remaining)) < 0 and c.__errno_location().* != c.EINTR) return sys.failure("poll(terminal cleanup)");
-        if (pollfd.revents & (c.POLLHUP | c.POLLERR) != 0) return error.ConnectionClosed;
-    }
 }

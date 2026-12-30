@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("sys.zig");
+const c = sys.c;
 
 pub const reset_keyboard = "\x1b[<65535u\x1b[=0u";
 pub const reset_screen = "\x1b[0m\x1b[0\"q\x1b]8;;\x1b\\\x1b(B\x1b)B\x1b*B\x1b+B\x0f\x1b}" ++ reset_keyboard;
@@ -22,6 +23,28 @@ pub fn finish(writer: *std.Io.Writer, size: sys.Size) !void {
     try writer.print("\x1b[{d};1H", .{size.rows});
     for (0..size.rows) |_| try writer.writeAll("\r\n");
     try writer.writeAll("\x1b[H");
+}
+
+pub fn writeControl(bytes: []const u8) !void {
+    const deadline = try sys.monotonicMilliseconds() + 100;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        offset += try sys.write(1, bytes[offset..], false);
+        if (offset == bytes.len) return;
+        const remaining = deadline - try sys.monotonicMilliseconds();
+        if (remaining <= 0) return error.TerminalOutputBlocked;
+        var event: c.struct_pollfd = .{ .fd = 1, .events = c.POLLOUT, .revents = 0 };
+        if (c.poll(&event, 1, @intCast(remaining)) < 0 and c.__errno_location().* != c.EINTR) return sys.failure("poll(terminal output)");
+        if (event.revents & (c.POLLHUP | c.POLLERR) != 0) return error.ConnectionClosed;
+    }
+}
+
+pub fn restore() !void {
+    const size = try sys.Size.onResize(0) orelse return writeControl(reset);
+    var buffer: [2048]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try finish(&writer, size);
+    try writeControl(writer.buffered());
 }
 
 test "finish restores shell display and input after interrupted application output" {

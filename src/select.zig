@@ -2,6 +2,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const sys = @import("sys.zig");
 const c = sys.c;
+const display = @import("display.zig");
 const config = @import("config.zig");
 const sessions = @import("sessions.zig");
 const connection = @import("connection.zig");
@@ -42,7 +43,7 @@ const Selector = struct {
     stream: Stream = undefined,
     state: render.State = .{},
     cache: render.Cache = .{},
-    output: protocol.Queue = .{ .limit = 16 * 1024 * 1024 },
+    output: protocol.Queue = .{ .limit = protocol.max_output },
     request: protocol.Queue = .{},
     reader: protocol.Reader = .{},
     frame: std.Io.Writer.Allocating,
@@ -417,10 +418,10 @@ const Selector = struct {
         self.next_draw = try sys.monotonicMilliseconds() + frame_interval_ms;
     }
 
-    fn resize(self: *Selector) !void {
+    fn resize(self: *Selector, size: sys.Size) !void {
         self.resetClicks();
         self.next_draw = null;
-        self.size = try sys.Size.get(0);
+        self.size = size;
         self.frame.clearRetainingCapacity();
         try self.vx.resize(self.allocator, &self.frame.writer, .{ .cols = self.size.cols, .rows = self.size.rows, .x_pixel = 0, .y_pixel = 0 });
         try self.output.append(self.allocator, self.frame.written());
@@ -488,7 +489,7 @@ const Selector = struct {
                 var info: c.struct_signalfd_siginfo = undefined;
                 while ((try sys.read(signal, std.mem.asBytes(&info))) != null) {
                     if (info.ssi_signo != c.SIGWINCH) return null;
-                    try self.resize();
+                    if (try sys.Size.onResize(0)) |size| try self.resize(size);
                 }
                 continue;
             }
@@ -602,40 +603,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     const signals = try sys.signalFd(&.{ c.SIGWINCH, c.SIGHUP, c.SIGTERM, c.SIGINT });
     defer sys.close(signals);
     defer sys.unblockSignals() catch @panic("failed to restore selector signals");
-    var saved: c.struct_termios = undefined;
-    _ = try sys.check(c.tcgetattr(0, &saved), "tcgetattr(select)");
-    var raw = saved;
-    c.cfmakeraw(&raw);
-    _ = try sys.check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(select)");
-    defer _ = c.tcsetattr(0, c.TCSANOW, &saved);
-    const input_flags = try sys.nonblocking(0, true);
-    defer _ = c.fcntl(0, c.F_SETFL, input_flags);
-    const output_flags = try sys.nonblocking(1, true);
-    defer _ = c.fcntl(1, c.F_SETFL, output_flags);
+    const raw = try sys.RawTerminal.enter(try sys.RawTerminal.attributes());
+    defer raw.restore();
     // 成对保存终端模式，使取消选择可以恢复原有提示符和鼠标设置。
     const begin = "\x1b[?1000;1002;1003;1006;2004s\x1b[?1000;1002;1003;1006l\x1b[?1049h\x1b[?2004h\x1b[>1u";
     const finish = "\x1b[?2026l\x1b[0m\x1b[?25h\x1b[<u\x1b[?1049l\x1b[?1000;1002;1003;1006;2004r";
-    try writeTerminal(begin);
-    defer {
-        writeTerminal(finish) catch {};
-    }
-    if (app.mouse_enabled) try writeTerminal("\x1b[?1000h\x1b[?1006h");
+    defer display.writeControl(finish) catch {};
+    try display.writeControl(begin);
+    if (app.mouse_enabled) try display.writeControl("\x1b[?1000h\x1b[?1006h");
     app.vx.state.alt_screen = true;
     app.vx.caps.rgb = true;
-    try app.resize();
+    try app.resize(try sys.Size.get(0));
     return app.loop(signals, changes);
-}
-
-fn writeTerminal(bytes: []const u8) !void {
-    const deadline = try sys.monotonicMilliseconds() + 100;
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        offset += try sys.write(1, bytes[offset..], false);
-        if (offset == bytes.len) return;
-        const remaining = deadline - try sys.monotonicMilliseconds();
-        if (remaining <= 0) return error.TerminalOutputBlocked;
-        var event: c.struct_pollfd = .{ .fd = 1, .events = c.POLLOUT, .revents = 0 };
-        if (c.poll(&event, 1, @intCast(remaining)) < 0 and c.__errno_location().* != c.EINTR) return sys.failure("poll(select terminal)");
-        if (event.revents & (c.POLLHUP | c.POLLERR) != 0) return error.ConnectionClosed;
-    }
 }

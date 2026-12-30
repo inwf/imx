@@ -45,10 +45,10 @@ pub const View = struct {
     pub fn start(self: *View, output: *protocol.Queue, mouse: bool) !void {
         self.stream = self.term.vtStream();
         self.stream.handler.effects.render_hold = &renderHold;
-        output.limit = 16 * 1024 * 1024;
+        output.limit = protocol.max_output;
         try output.append(self.allocator, display.reset ++ "\x1b[?1049h\x1b[?2004h\x1b[>1u");
         if (mouse) try output.append(self.allocator, "\x1b[?1000h\x1b[?1006h");
-        try self.resize(output);
+        try self.resize(output, try sys.Size.get(0));
     }
 
     pub fn deinit(self: *View) void {
@@ -70,8 +70,7 @@ pub const View = struct {
         self.repaint = true;
     }
 
-    pub fn resize(self: *View, output: *protocol.Queue) !void {
-        const size = try sys.Size.get(0);
+    pub fn resize(self: *View, output: *protocol.Queue, size: sys.Size) !void {
         self.frame.clearRetainingCapacity();
         try self.vx.resize(self.allocator, &self.frame.writer, .{ .cols = size.cols, .rows = size.rows, .x_pixel = 0, .y_pixel = 0 });
         try output.append(self.allocator, self.frame.written());
