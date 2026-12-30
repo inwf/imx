@@ -205,25 +205,14 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
     const signal = try sys.signalFd(&.{ c.SIGWINCH, c.SIGTERM, c.SIGHUP, c.SIGINT });
     defer sys.close(signal);
     defer sys.unblockSignals() catch @panic("failed to restore signal mask");
-    var saved_termios: c.struct_termios = undefined;
-    _ = try sys.check(c.tcgetattr(0, &saved_termios), "tcgetattr");
-    var raw = saved_termios;
-    c.cfmakeraw(&raw);
-    _ = try sys.check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(raw)");
+    _ = try sys.nonblocking(fd, true);
+    const raw = try sys.RawTerminal.enter(try sys.RawTerminal.attributes());
     defer {
-        _ = c.tcsetattr(0, c.TCSANOW, &saved_termios);
-        resetDisplay() catch |err| {
+        const result = display.restore();
+        raw.restore();
+        result catch |err| {
             if (err != error.ConnectionClosed) std.process.exit(1);
         };
-    }
-    const stdin_flags = try sys.check(c.fcntl(0, c.F_GETFL), "fcntl(stdin)");
-    const stdout_flags = try sys.check(c.fcntl(1, c.F_GETFL), "fcntl(stdout)");
-    _ = try sys.nonblocking(0, true);
-    _ = try sys.nonblocking(1, true);
-    _ = try sys.nonblocking(fd, true);
-    defer {
-        _ = c.fcntl(1, c.F_SETFL, stdout_flags);
-        _ = c.fcntl(0, c.F_SETFL, stdin_flags);
     }
     try records.unlock();
     var input: protocol.Queue = .{};
@@ -266,54 +255,48 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        var pollfds = [_]c.struct_pollfd{
-            .{ .fd = if (connected and !detaching and prepared == null) 0 else -1, .events = if (input.pending().len < protocol.max_queue - keyboard.Input.read_size * 2 - 16) c.POLLIN else 0, .revents = 0 },
-            .{ .fd = if (connected) fd else -1, .events = @as(c_short, if (output.pending().len < protocol.max_queue - protocol.max_payload - 8) c.POLLIN else 0) | @as(c_short, if (input.pending().len > 0) c.POLLOUT else 0), .revents = 0 },
-            .{ .fd = signal, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = if (output.pending().len > 0) 1 else -1, .events = c.POLLOUT, .revents = 0 },
-            .{ .fd = if (reloadable) pane.? else -1, .events = c.POLLIN, .revents = 0 },
-        };
-        var timeout: c_int = if (prepared != null) blk: {
-            const remaining = switch_deadline - try sys.monotonicMilliseconds();
-            if (remaining <= 0) return error.SwitchTimeout;
-            break :blk @intCast(remaining);
-        } else if (connected) -1 else 100;
-        if (connected) {
-            if (keys.deadline) |deadline| {
-                const remaining: c_int = @intCast(@max(0, deadline - try sys.monotonicMilliseconds()));
-                timeout = if (timeout < 0) remaining else @min(timeout, remaining);
-            }
+        const Fds = std.enums.EnumArray(enum { input, server, signal, output, options }, c.struct_pollfd);
+        var pollfds = Fds.init(.{
+            .input = if (connected and !detaching and prepared == null)
+                sys.pollFd(0, input.pending().len < protocol.max_queue - keyboard.Input.read_size * 2 - 16, false)
+            else
+                sys.inactive,
+            .server = if (connected)
+                sys.pollFd(fd, output.pending().len < protocol.max_queue - protocol.max_payload - 8, input.pending().len > 0)
+            else
+                sys.inactive,
+            .signal = sys.pollFd(signal, true, false),
+            .output = if (output.pending().len > 0) sys.pollFd(1, false, true) else sys.inactive,
+            .options = if (reloadable) sys.pollFd(pane.?, true, false) else sys.inactive,
+        });
+        var deadline: sys.Deadline = .{};
+        const now = try sys.monotonicMilliseconds();
+        if (prepared != null) {
+            if (now >= switch_deadline) return error.SwitchTimeout;
+            deadline.include(switch_deadline);
         }
+        if (connected) deadline.include(keys.deadline) else deadline.include(now + 100);
         if (viewer) |*view| {
-            if (view.dirty and output.pending().len == 0) {
-                const remaining: c_int = @intCast(@max(0, view.frameDeadline() - try sys.monotonicMilliseconds()));
-                timeout = if (timeout < 0) remaining else @min(timeout, remaining);
-            }
+            if (view.dirty and output.pending().len == 0) deadline.include(view.frameDeadline());
         }
-        const count = c.poll(&pollfds, pollfds.len, timeout);
-        if (count < 0) {
-            if (c.__errno_location().* == c.EINTR) continue;
-            return sys.failure("poll(client)");
+        if (!try deadline.poll(&pollfds.values, "poll(client)")) {
+            if (!connected and output.pending().len > 0) return error.TerminalOutputBlocked;
+            continue;
         }
-        if (count == 0) {
-            if (connected and keys.deadline != null) continue;
-            if (viewer != null and viewer.?.dirty and output.pending().len == 0) continue;
-            return if (prepared != null) error.SwitchTimeout else error.TerminalOutputBlocked;
-        }
-        if (pollfds[2].revents & c.POLLIN != 0) {
+        if (pollfds.get(.signal).revents & c.POLLIN != 0) {
             var info: c.struct_signalfd_siginfo = undefined;
             while ((try sys.read(signal, std.mem.asBytes(&info))) != null) {
                 if (info.ssi_signo == c.SIGWINCH) {
+                    const next_size = try sys.Size.onResize(0) orelse continue;
                     if (viewer) |*view| {
-                        try view.resize(&output);
+                        try view.resize(&output, next_size);
                     } else {
-                        const next_size = try sys.Size.get(0);
                         try input.message(allocator, .resize, &next_size.encode());
                     }
                 } else return;
             }
         }
-        if (reloadable and (pollfds[4].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0 or pollfds[0].revents & c.POLLIN != 0)) {
+        if (reloadable and (pollfds.get(.options).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0 or pollfds.get(.input).revents & c.POLLIN != 0)) {
             var buffer: [8192]u8 = undefined;
             while (try sys.read(pane.?, &buffer)) |n| {
                 if (n == 0) return;
@@ -327,19 +310,20 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        if (pollfds[0].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
+        if (pollfds.get(.input).revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
             var buffer: [keyboard.Input.read_size]u8 = undefined;
             if (try sys.readPty(0, &buffer)) |n| {
                 if (n == 0) return;
-                const now = try sys.monotonicMilliseconds();
+                const received = try sys.monotonicMilliseconds();
                 if (viewer) |*view| {
-                    for (buffer[0..n]) |byte| {
-                        const result = try keys.feed(&.{byte}, now);
+                    var remaining: []const u8 = buffer[0..n];
+                    while (remaining.len > 0) {
+                        const result = try keys.nextEvent(&remaining, received);
                         if (closeReadOnly(bindings, result)) return;
                         try view.input(result, bindings, &output);
                     }
                 } else {
-                    const result = try keys.feed(buffer[0..n], now);
+                    const result = try keys.feed(buffer[0..n], received);
                     if (result.bytes.len != 0) try input.message(allocator, .input, result.bytes);
                     if (result.action) |action| {
                         switch (action) {
@@ -351,7 +335,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        if (pollfds[1].revents & c.POLLIN != 0) {
+        if (pollfds.get(.server).revents & c.POLLIN != 0) {
             connected = reader.receive(allocator, fd) catch |err| switch (err) {
                 error.ConnectionClosed => false,
                 else => return err,
@@ -428,18 +412,18 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
-        if (pollfds[1].revents & c.POLLOUT != 0) {
+        if (pollfds.get(.server).revents & c.POLLOUT != 0) {
             input.flush(fd, true) catch |err| switch (err) {
                 error.ConnectionClosed => connected = false,
                 else => return err,
             };
         }
         if (detaching and input.pending().len == 0) return;
-        if (pollfds[3].revents & c.POLLOUT != 0) try output.flush(1, false);
-        if (pollfds[3].revents & (c.POLLHUP | c.POLLERR) != 0) return;
-        if (pollfds[1].revents & c.POLLERR != 0) connected = false;
+        if (pollfds.get(.output).revents & c.POLLOUT != 0) try output.flush(1, false);
+        if (pollfds.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return;
+        if (pollfds.get(.server).revents & c.POLLERR != 0) connected = false;
         // POLLHUP 可以和未读取的数据同时到达，继续读取直到取得 EOF。
-        if (pollfds[1].revents & c.POLLHUP != 0 and pollfds[1].revents & c.POLLIN == 0) connected = false;
+        if (pollfds.get(.server).revents & c.POLLHUP != 0 and pollfds.get(.server).revents & c.POLLIN == 0) connected = false;
     }
 }
 
@@ -451,24 +435,4 @@ fn closeReadOnly(bindings: keyboard.Bindings, result: keyboard.Input.Result) boo
     if (bindings.select_all.matches(key, result.bytes) or bindings.copy_selection.matches(key, result.bytes)) return false;
     return key.matchExact('q', .{}) or key.matchExact(vaxis.Key.escape, .{}) or
         bindings.close_pane.matches(key, result.bytes);
-}
-
-pub fn resetDisplay() !void {
-    var buffer: [2048]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try display.finish(&writer, try sys.Size.get(0));
-    const flags = try sys.nonblocking(1, true);
-    defer _ = c.fcntl(1, c.F_SETFL, flags);
-    const bytes = writer.buffered();
-    var offset: usize = 0;
-    const deadline = try sys.monotonicMilliseconds() + 100;
-    while (offset < bytes.len) {
-        offset += try sys.write(1, bytes[offset..], false);
-        if (offset == bytes.len) break;
-        const remaining = deadline - try sys.monotonicMilliseconds();
-        if (remaining <= 0) return error.TerminalCleanupBlocked;
-        var pollfd: c.struct_pollfd = .{ .fd = 1, .events = c.POLLOUT, .revents = 0 };
-        if (c.poll(&pollfd, 1, @intCast(remaining)) < 0 and c.__errno_location().* != c.EINTR) return sys.failure("poll(terminal cleanup)");
-        if (pollfd.revents & (c.POLLHUP | c.POLLERR) != 0) return error.ConnectionClosed;
-    }
 }

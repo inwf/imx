@@ -1,4 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import os
 from pathlib import Path
@@ -47,7 +46,10 @@ def setup_shell(environment, shell):
 
 
 def enter(environment, name="dev"):
-    child = environment.spawn(name, initialize=False)
+    return wait_for_prompt(environment.spawn(name, initialize=False), name)
+
+
+def wait_for_prompt(child, name):
     child.expect_screen(f"[{name}] BASE:")
     child.sendline("cd")
     child.expect_prompt(f"[{name}] BASE:~> ")
@@ -260,12 +262,11 @@ def test_concurrent_prompt_installation_has_one_block(sessions):
     path, _ = setup_shell(sessions, "bash")
     settings(sessions, True)
 
-    def launch(index):
-        return enter(sessions, f"session-{index}")
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        children = list(pool.map(launch, range(8)))
-    assert len(sessions.sessions()) == len(children)
+    names = [f"session-{index}" for index in range(8)]
+    children = sessions.spawn_together(names)
+    for child, name in zip(children, names, strict=True):
+        wait_for_prompt(child, name)
+    assert {row["NAME"] for row in sessions.sessions()} == set(names)
     assert path.read_text().count(BEGIN) == 1
     assert (sessions.home / ".profile").read_text().count(BEGIN) == 1
 

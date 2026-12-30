@@ -339,6 +339,7 @@ def test_configured_border_color_follows_focus(sessions, color, mouse):
         child.expect_exact(title)
     child.send("\x1b\\")
     sessions.wait(lambda: sessions.sessions()[0]["CLIENTS"] == "0")
+    child.expect_screen("0: shell")
     destination = sessions.path / "colored-shell"
     child.sendline(f"printf ready > {shlex.quote(str(destination))}")
     sessions.wait(lambda: destination.exists() and destination.read_text() == "ready")

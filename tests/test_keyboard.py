@@ -274,3 +274,53 @@ def test_control_string_responses_do_not_trigger_alt_shortcuts(sessions):
     assert child.isalive()
     child.send("\x1b\\")
     child.expect(pexpect.EOF)
+
+
+@pytest.mark.parametrize("name", [None, "dev"])
+def test_large_paste_waits_for_a_busy_foreground_program(sessions, name):
+    child = sessions.spawn(name=name)
+    child.sendline("stty raw -echo; printf '\\033[?2004hPASTE_READY'; "
+                   "sleep 0.6; exec cat >received")
+    child.expect_screen("PASTE_READY")
+    # 暂停读取，使输入超过后台队列容量。粘贴内容里的快捷键和鼠标事件必须原样抵达。
+    payload = ("中文abcdef0123456789\n" * 24000 + "\x1bd\x1b\\\x1b[<0;55;3M").encode()
+    data = b"\x1b[200~" + payload + b"\x1b[201~"
+    fd = child.child_fd
+    os.set_blocking(fd, False)
+    try:
+        remaining = memoryview(data)
+        deadline = time.monotonic() + 5
+        while remaining and time.monotonic() < deadline:
+            try:
+                remaining = remaining[os.write(fd, remaining):]
+            except BlockingIOError:
+                time.sleep(0.005)
+        assert not remaining
+    finally:
+        os.set_blocking(fd, True)
+    path = sessions.path / "received"
+    sessions.wait(lambda: not child.isalive() or (path.exists() and path.stat().st_size >= len(data)))
+    assert child.isalive()
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize("output_bytes", [0, 512 * 1024], ids=["read-first", "write-first"])
+def test_detach_drains_paste_queued_while_program_is_busy(sessions, output_bytes):
+    child = sessions.spawn()
+    child.sendline("stty raw -echo; printf '\\033[?2004hPASTE_READY'; "
+                   "while [[ ! -e drain ]]; do sleep 0.01; done; "
+                   f"printf '%*s' {output_bytes} ''; exec cat >received")
+    child.expect_screen("PASTE_READY")
+    # 超过后台暂停读取的阈值，且剩余部分可以放进套接字缓冲区。
+    packet = "\x1b[200~" + "x" * (160 * 1024) + "\x1b[201~"
+    try:
+        child.send(packet + "\x1b\\")
+        child.expect(pexpect.EOF)
+    finally:
+        (sessions.path / "drain").touch()
+    dest = sessions.path / "received"
+    sessions.wait(lambda: dest.exists() and dest.stat().st_size >= len(packet))
+    received = dest.read_bytes()
+    assert received.endswith(b"\x1b[201~")
+    assert received == packet.encode()
+    sessions.wait(lambda: sessions.sessions()[0]["CLIENTS"] == "0")

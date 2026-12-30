@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const c = sys.c;
 const config = @import("config.zig");
+const sessions = @import("sessions.zig");
 const protocol = @import("protocol.zig");
 const terminal = @import("terminal.zig");
 const preview = @import("preview.zig");
@@ -79,6 +80,7 @@ const Client = struct {
     history_reader: ?HistoryReader = null,
     preview_frame: preview.Frame = .{},
     closing: bool = false,
+    hung_up: bool = false,
     supports_switch: bool = false,
     supports_rename: bool = false,
     supports_readonly: bool = false,
@@ -88,6 +90,11 @@ const Client = struct {
     switch_name: ?[]u8 = null,
     switch_sent: bool = false,
     switch_departing: bool = false,
+
+    fn canRead(self: *const Client) bool {
+        const session = self.session orelse return true;
+        return self.read_only or !session.input_paused;
+    }
 
     fn flushLive(self: *Client) !void {
         const pending = self.live.pending().len;
@@ -107,6 +114,7 @@ const Session = struct {
     term: terminal.vt.Terminal,
     stream: Stream,
     input: protocol.Queue = .{},
+    input_paused: bool = false,
     response_error: ?anyerror = null,
     clients: std.ArrayList(*Client) = .empty,
     previews: std.ArrayList(*Client) = .empty,
@@ -137,9 +145,11 @@ const Server = struct {
     sessions: std.StringHashMap(*Session),
     next_id: u64 = 3,
 
-    fn watch(self: *Server, operation: c_int, fd: c_int, id: u64, writable: bool) !void {
+    fn watch(self: *Server, operation: c_int, fd: c_int, id: u64, readable: bool, writable: bool) !void {
         var event: c.struct_epoll_event = std.mem.zeroes(c.struct_epoll_event);
-        event.events = @intCast(c.EPOLLIN | c.EPOLLRDHUP | @as(c_int, if (writable) c.EPOLLOUT else 0));
+        // 暂停读取期间，挂断仍会触发 epoll。只通知一次，恢复读取时由 updateSession 重新注册。
+        event.events = if (readable) c.EPOLLIN | c.EPOLLRDHUP else c.EPOLLONESHOT;
+        if (writable) event.events |= c.EPOLLOUT;
         event.data.u64 = id;
         _ = try sys.check(c.epoll_ctl(self.epoll, operation, fd, &event), "epoll_ctl");
     }
@@ -148,7 +158,7 @@ const Server = struct {
         const id = self.next_id;
         self.next_id += 1;
         try self.resources.put(id, resource);
-        try self.watch(c.EPOLL_CTL_ADD, fd, id, false);
+        try self.watch(c.EPOLL_CTL_ADD, fd, id, true, false);
         return id;
     }
 
@@ -159,11 +169,21 @@ const Server = struct {
     }
 
     fn updateClient(self: *Server, client: *Client) !void {
-        try self.watch(c.EPOLL_CTL_MOD, client.fd, client.id, client.output.pending().len > 0 or client.live.pending().len > 0 or client.snapshot != null or client.closing);
+        const writable = !client.hung_up and (client.output.pending().len > 0 or client.live.pending().len > 0 or client.snapshot != null or client.closing);
+        try self.watch(c.EPOLL_CTL_MOD, client.fd, client.id, client.canRead(), writable);
     }
 
     fn updateSession(self: *Server, session: *Session) !void {
-        try self.watch(c.EPOLL_CTL_MOD, session.fd, session.id, session.input.pending().len > 0);
+        const pending = session.input.pending().len;
+        try self.watch(c.EPOLL_CTL_MOD, session.fd, session.id, true, pending > 0);
+        // 为下一次读取保留一个完整帧的空间。前台程序继续读取后再唤醒写入者。
+        const high_water: usize = protocol.max_queue - protocol.max_payload;
+        const paused = pending > (if (session.input_paused) high_water / 2 else high_water);
+        if (paused == session.input_paused) return;
+        session.input_paused = paused;
+        for (session.clients.items) |client| {
+            if (!client.read_only) try self.updateClient(client);
+        }
     }
 
     fn focus(self: *Server, session: *Session, focused: bool) !void {
@@ -237,7 +257,7 @@ const Server = struct {
         var index: usize = 0;
         while (index < session.clients.items.len) {
             const client = session.clients.items[index];
-            if (client.read_only) {
+            if (client.read_only and !client.hung_up) {
                 // 尺寸通知与后续程序输出共用有序队列。
                 client.live.message(self.allocator, .resize, &size.encode()) catch |err| switch (err) {
                     error.SlowClient => {
@@ -339,17 +359,16 @@ const Server = struct {
 
     fn currentDirectory(self: *Server, session: *const Session) ![]u8 {
         if (session.exited) return error.SessionNotFound;
-        var path: [64]u8 = undefined;
-        const link = try std.fmt.bufPrint(&path, "/proc/{d}/cwd", .{session.pid});
-        var directory: [std.fs.max_path_bytes]u8 = undefined;
-        const length = std.Io.Dir.readLinkAbsolute(self.io, link, &directory) catch |err| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const directory = sys.processDirectory(self.io, session.pid, &buffer) catch |err| {
             if (err == error.FileNotFound) return error.SessionNotFound;
             return err;
         };
-        return std.fmt.allocPrint(self.allocator, "{f}", .{std.zig.fmtString(directory[0..length])});
+        return std.fmt.allocPrint(self.allocator, "{f}", .{std.zig.fmtString(directory)});
     }
 
     fn respond(self: *Server, client: *Client, tag: protocol.Tag, payload: []const u8) !void {
+        if (client.hung_up) return;
         try client.output.message(self.allocator, tag, payload);
         try self.updateClient(client);
     }
@@ -503,7 +522,7 @@ const Server = struct {
                 const caller = try config.peer(client.fd);
                 if (c.getsid(caller.pid) != session.pid) return error.SwitchOutsideSession;
                 const active = session.input_client orelse session.leader orelse return error.NoAttachedClient;
-                if (active.switch_departing) return error.NoAttachedClient;
+                if (active.hung_up or active.switch_departing) return error.NoAttachedClient;
                 if (!active.supports_switch) return error.SwitchUnsupportedByClient;
                 if (active.switch_peer != null) return error.SwitchInProgress;
                 const name = try self.allocator.dupe(u8, msg.payload);
@@ -516,6 +535,7 @@ const Server = struct {
             .switch_session, .switch_readonly => {
                 if (client.session != null or client.switch_sent) return error.InvalidMessage;
                 const active = client.switch_peer orelse return error.SwitchClientDisconnected;
+                if (active.hung_up) return error.SwitchClientDisconnected;
                 if (msg.tag == .switch_readonly and !active.supports_readonly) return error.ReadOnlyUnsupportedByClient;
                 const name = client.switch_name orelse return error.InvalidMessage;
                 const fields = try protocol.Attach.decode(msg.payload);
@@ -622,22 +642,22 @@ const Server = struct {
                                 try sys.formatDateTime(&created, session.created, options.created_format),
                                 directory.?,
                             };
-                            for (fields, &widths) |field, *width| width.* = @max(width.*, try displayWidth(field));
+                            for (fields, &widths) |field, *width| width.* = @max(width.*, try sessions.displayWidth(field));
                         }
                     }
-                    try listRow(&builder.writer, headings, widths, table);
+                    try sessions.writeRow(&builder.writer, &headings, &widths, table);
                     for (names.items) |name| {
                         const session = self.sessions.get(name).?;
                         var pid: [20]u8 = undefined;
                         var count: [20]u8 = undefined;
                         var created: [sys.max_created_display]u8 = undefined;
-                        try listRow(&builder.writer, .{
+                        try sessions.writeRow(&builder.writer, &.{
                             session.name,
                             try std.fmt.bufPrint(&pid, "{d}", .{session.pid}),
                             try std.fmt.bufPrint(&count, "{d}", .{session.clients.items.len}),
                             try sys.formatDateTime(&created, session.created, options.created_format),
                             directory.?,
-                        }, widths, table);
+                        }, &widths, table);
                     }
                 }
                 client.snapshot = try builder.toOwnedSlice();
@@ -711,7 +731,18 @@ const Server = struct {
     }
 
     fn clientEvent(self: *Server, client: *Client, events: u32) !void {
-        if (events & c.EPOLLIN != 0) {
+        // 完全挂断后只排空输入。半关闭写端的客户端仍可以接收输出。
+        if (events & c.EPOLLHUP != 0) client.hung_up = true;
+        if (client.hung_up and client.closing) return self.dropClient(client);
+        if (client.hung_up and !client.canRead()) {
+            // 客户端分离时可能还有输入留在内核缓冲区，等 PTY 有空间后再读到 EOF。
+            var unread: c_int = 0;
+            _ = try sys.check(c.ioctl(client.fd, c.FIONREAD, &unread), "ioctl(pending client input)");
+            if (unread != 0) return;
+            return self.dropClient(client);
+        }
+        // 同轮 epoll_wait 返回的另一个客户端可能已经填满了输入队列。
+        if ((client.hung_up or events & c.EPOLLIN != 0) and client.canRead()) {
             const alive = client.reader.receive(self.allocator, client.fd) catch |err| switch (err) {
                 error.ConnectionClosed => false,
                 error.MessageTooLarge => {
@@ -743,6 +774,7 @@ const Server = struct {
                 if (client.closing) break;
             }
         }
+        if (client.hung_up) return;
         if (events & c.EPOLLOUT != 0) {
             // 已经发送部分字节的输出必须先完成，保持切换消息的字节顺序。
             if (client.live_started) {
@@ -784,7 +816,7 @@ const Server = struct {
             if (client.preview != null) try self.sendPreview(client);
             try self.updateClient(client);
         }
-        if (events & (c.EPOLLERR | c.EPOLLHUP | c.EPOLLRDHUP) != 0 and events & c.EPOLLIN == 0) return self.dropClient(client);
+        if (events & (c.EPOLLERR | c.EPOLLRDHUP) != 0 and events & c.EPOLLIN == 0) return self.dropClient(client);
     }
 
     fn sessionEvent(self: *Server, session: *Session, events: u32) !void {
@@ -804,6 +836,10 @@ const Server = struct {
                 var i: usize = 0;
                 while (i < session.clients.items.len) {
                     const client = session.clients.items[i];
+                    if (client.hung_up) {
+                        i += 1;
+                        continue;
+                    }
                     client.live.growForScreen(.{ .cols = session.term.cols, .rows = session.term.rows });
                     // 屏幕快照必须先发送，期间产生的输出保存在有容量限制的队列中。
                     client.live.message(self.allocator, .output, buffer[0..count]) catch |err| switch (err) {
@@ -907,26 +943,6 @@ const Server = struct {
     }
 };
 
-fn displayWidth(text: []const u8) !usize {
-    var iterator = (try std.unicode.Utf8View.init(text)).iterator();
-    var width: usize = 0;
-    while (iterator.nextCodepoint()) |codepoint| width += terminal.vt.unicode.codepointWidth(codepoint);
-    return width;
-}
-
-fn listRow(writer: *std.Io.Writer, fields: [5][]const u8, widths: [5]usize, table: bool) !void {
-    for (fields, widths, 0..) |field, width, index| {
-        try writer.writeAll(field);
-        if (index == fields.len - 1) {
-            try writer.writeByte('\n');
-        } else if (table) {
-            try writer.splatByteAll(' ', width - try displayWidth(field) + 2);
-        } else {
-            try writer.writeByte('\t');
-        }
-    }
-}
-
 fn writePty(handler: *Handler, data: []const u8) void {
     const session: *Session = @fieldParentPtr("term", handler.terminal);
     if (session.response_error != null) return;
@@ -940,7 +956,7 @@ fn deviceAttributes(_: *Handler) terminal.vt.device_attributes.Attributes {
 }
 
 fn signalClient(client: *const Client) !void {
-    if (client.session == null) return;
+    if (client.session == null or client.hung_up) return;
     const credentials = try config.peer(client.fd);
     const raw = std.os.linux.pidfd_open(credentials.pid, 0);
     switch (std.os.linux.errno(raw)) {
@@ -1121,8 +1137,8 @@ pub fn run(allocator: Allocator, io: std.Io, cfg: *const config.Config, ready_fd
     }
     try self.resources.put(1, .listener);
     try self.resources.put(2, .signal);
-    try self.watch(c.EPOLL_CTL_ADD, listener, 1, false);
-    try self.watch(c.EPOLL_CTL_ADD, signal, 2, false);
+    try self.watch(c.EPOLL_CTL_ADD, listener, 1, true, false);
+    try self.watch(c.EPOLL_CTL_ADD, signal, 2, true, false);
     try sys.writeAll(ready_fd, "R", false);
     sys.close(ready_fd);
     self.loop() catch |err| {

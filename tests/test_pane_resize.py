@@ -604,6 +604,35 @@ def test_drag_reflows_idle_panes_and_preserves_live_sizes_across_reads(sessions)
             os.close(tty)
 
 
+@pytest.mark.parametrize("number", [0, 1], ids=["named", "plain"])
+def test_long_history_shows_one_shot_resize_updates_before_mouse_release(sessions, number):
+    terminal = PaneTerminal(sessions)
+    terminal.split()
+    terminal.visible("1: shell")
+    terminal.focus(number)
+    # 程序只在收到 SIGWINCH 时刷新，不依赖定时输出唤醒工作区。
+    program = r"""
+import os, signal
+def draw(*_):
+    cols = os.get_terminal_size(1).columns
+    os.write(1, f"\x1b[2J\x1b[HRESIZED-{cols}".encode())
+signal.signal(signal.SIGWINCH, draw)
+draw()
+while True:
+    signal.pause()
+"""
+    script = shlex.join([sys.executable, "-c", program])
+    terminal.child.sendline("printf '%04d history\\n' {1..800}; exec " + script)
+    terminal.visible("RESIZED-48")
+    terminal.child.send("\x1b[<0;50;8M")
+    for target in (61, 39, 50):
+        terminal.child.send(f"\x1b[<32;{target};8M")
+        width = target - 2 if number == 0 else 98 - target
+        column = 1 if number == 0 else target + 1
+        terminal.wait(lambda: terminal.screen.display[1][column:].startswith(f"RESIZED-{width}"))
+    terminal.child.send("\x1b[<0;50;8m")
+
+
 def test_drag_updates_four_panes_with_continuous_synchronized_output(sessions):
     terminal = PaneTerminal(sessions)
     make_grid(terminal, "down")

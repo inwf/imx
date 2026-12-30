@@ -83,6 +83,10 @@ pub const Reader = struct {
         self.bytes.deinit(allocator);
     }
 
+    pub fn empty(self: *const Reader) bool {
+        return self.offset == self.bytes.items.len;
+    }
+
     pub fn receive(self: *Reader, allocator: std.mem.Allocator, fd: c_int) !bool {
         if (self.offset != 0) {
             const left = self.bytes.items.len - self.offset;
@@ -90,10 +94,12 @@ pub const Reader = struct {
             self.bytes.items.len = left;
             self.offset = 0;
         }
+        // 只读到当前帧的容量上限。流中紧跟的下一帧留给下一次读取。
+        const available = max_payload + 8 - self.bytes.items.len;
+        if (available == 0) return error.MessageTooLarge;
         var buffer: [4096]u8 = undefined;
-        const n = (try sys.read(fd, &buffer)) orelse return true;
+        const n = (try sys.read(fd, buffer[0..@min(buffer.len, available)])) orelse return true;
         if (n == 0) return false;
-        if (self.bytes.items.len + n > max_payload + 8) return error.MessageTooLarge;
         try self.bytes.appendSlice(allocator, buffer[0..n]);
         return true;
     }
@@ -122,34 +128,43 @@ pub const Queue = struct {
         self.bytes.deinit(allocator);
     }
 
+    pub fn clear(self: *Queue) void {
+        self.bytes.clearRetainingCapacity();
+        self.offset = 0;
+    }
+
     pub fn pending(self: *const Queue) []const u8 {
         return self.bytes.items[self.offset..];
     }
 
-    pub fn append(self: *Queue, allocator: std.mem.Allocator, bytes: []const u8) !void {
+    fn reserve(self: *Queue, allocator: std.mem.Allocator, length: usize) !void {
         const left = self.pending().len;
-        if (left + bytes.len > self.limit) return error.SlowClient;
-        if (self.offset != 0 and self.bytes.items.len + bytes.len > self.limit) {
+        if (length > self.limit - left) return error.SlowClient;
+        if (self.offset != 0 and self.bytes.items.len + length > @min(self.limit, self.bytes.capacity)) {
             std.mem.copyForwards(u8, self.bytes.items[0..left], self.pending());
             self.bytes.items.len = left;
             self.offset = 0;
         }
-        try self.bytes.appendSlice(allocator, bytes);
+        try self.bytes.ensureUnusedCapacity(allocator, length);
+    }
+
+    pub fn append(self: *Queue, allocator: std.mem.Allocator, bytes: []const u8) !void {
+        try self.reserve(allocator, bytes.len);
+        self.bytes.appendSliceAssumeCapacity(bytes);
     }
 
     pub fn message(self: *Queue, allocator: std.mem.Allocator, tag: Tag, payload: []const u8) !void {
-        if (self.pending().len + 8 + payload.len > self.limit) return error.SlowClient;
-        try self.append(allocator, &header(tag, payload.len));
-        try self.append(allocator, payload);
+        if (payload.len > max_payload) return error.MessageTooLarge;
+        const prefix = header(tag, payload.len);
+        try self.reserve(allocator, prefix.len + payload.len);
+        self.bytes.appendSliceAssumeCapacity(&prefix);
+        self.bytes.appendSliceAssumeCapacity(payload);
     }
 
     pub fn flush(self: *Queue, fd: c_int, socket: bool) !void {
         if (self.pending().len == 0) return;
         self.offset += try sys.write(fd, self.pending(), socket);
-        if (self.offset == self.bytes.items.len) {
-            self.bytes.clearRetainingCapacity();
-            self.offset = 0;
-        }
+        if (self.offset == self.bytes.items.len) self.clear();
     }
 };
 
@@ -182,4 +197,40 @@ test "protocol validates versions and message limits" {
     std.mem.writeInt(u32, bad[0..4], max_payload + 1, .little);
     bad[6] = 1;
     try std.testing.expectError(error.MessageTooLarge, decodeHeader(&bad));
+}
+
+test "maximum payload followed immediately by another frame" {
+    const allocator = std.testing.allocator;
+    var pair: [2]c_int = undefined;
+    _ = try sys.check(sys.c.socketpair(sys.c.AF_UNIX, sys.c.SOCK_STREAM | sys.c.SOCK_NONBLOCK, 0, &pair), "socketpair");
+    defer sys.close(pair[0]);
+    defer sys.close(pair[1]);
+    var reader: Reader = .{};
+    defer reader.deinit(allocator);
+    try reader.bytes.appendSlice(allocator, &header(.output, max_payload));
+    @memset(try reader.bytes.addManyAsSlice(allocator, max_payload - 1), 'a');
+    try std.testing.expect(try reader.next() == null);
+    try sys.writeAll(pair[0], "z" ++ header(.done, 0), true);
+    try std.testing.expect(try reader.receive(allocator, pair[1]));
+    const first = (try reader.next()).?;
+    try std.testing.expectEqual(Tag.output, first.tag);
+    try std.testing.expectEqual(max_payload, first.payload.len);
+    try std.testing.expectEqual('z', first.payload[max_payload - 1]);
+    try std.testing.expect(try reader.receive(allocator, pair[1]));
+    try std.testing.expectEqual(Tag.done, (try reader.next()).?.tag);
+}
+
+test "queue reserves a complete frame before publishing the header" {
+    var space: [16]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&space);
+    const allocator = fixed.allocator();
+    var queue: Queue = .{};
+    defer queue.deinit(allocator);
+    try queue.bytes.ensureTotalCapacityPrecise(allocator, space.len);
+    try queue.append(allocator, "sentdata");
+    queue.offset = 4;
+    try std.testing.expectError(error.OutOfMemory, queue.message(allocator, .input, "too large"));
+    try std.testing.expectEqualStrings("data", queue.pending());
+    try queue.message(allocator, .input, "fits");
+    try std.testing.expectEqualStrings("data" ++ header(.input, 4) ++ "fits", queue.pending());
 }

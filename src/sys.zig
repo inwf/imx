@@ -46,6 +46,43 @@ pub fn monotonicMilliseconds() !i64 {
     return time.sec * 1000 + @divTrunc(time.nsec, 1_000_000);
 }
 
+pub const inactive = pollFd(-1, false, false);
+
+pub fn pollFd(fd: c_int, readable: bool, writable: bool) c.struct_pollfd {
+    const input: c_short = if (readable) c.POLLIN else 0;
+    const output: c_short = if (writable) c.POLLOUT else 0;
+    return .{ .fd = fd, .events = input | output, .revents = 0 };
+}
+
+pub const Deadline = struct {
+    at: ?i64 = null,
+
+    pub fn include(self: *Deadline, candidate: ?i64) void {
+        const value = candidate orelse return;
+        self.at = @min(self.at orelse value, value);
+    }
+
+    pub fn timeout(self: Deadline, now: i64) c_int {
+        const at = self.at orelse return -1;
+        return @intCast(std.math.clamp(at - now, 0, std.math.maxInt(c_int)));
+    }
+
+    pub fn poll(self: Deadline, fds: []c.struct_pollfd, operation: []const u8) !bool {
+        while (true) {
+            const result = c.poll(fds.ptr, @intCast(fds.len), self.timeout(try monotonicMilliseconds()));
+            if (result < 0 and c.__errno_location().* == c.EINTR) continue;
+            return try check(result, operation) > 0;
+        }
+    }
+};
+
+pub fn processDirectory(io: std.Io, pid: c.pid_t, buffer: []u8) ![]const u8 {
+    var path: [64]u8 = undefined;
+    const link = try std.fmt.bufPrint(&path, "/proc/{d}/cwd", .{pid});
+    const length = try std.Io.Dir.readLinkAbsolute(io, link, buffer);
+    return buffer[0..length];
+}
+
 pub fn socketTimeout(fd: c_int, milliseconds: u32) !void {
     const timeout: c.struct_timeval = .{ .tv_sec = milliseconds / 1000, .tv_usec = (milliseconds % 1000) * 1000 };
     for ([_]c_int{ c.SO_RCVTIMEO, c.SO_SNDTIMEO }) |option| {
@@ -77,6 +114,35 @@ pub fn nonblocking(fd: c_int, enabled: bool) !c_int {
     _ = try check(c.fcntl(fd, c.F_SETFL, if (enabled) flags | c.O_NONBLOCK else flags & ~@as(c_int, c.O_NONBLOCK)), "fcntl(F_SETFL)");
     return flags;
 }
+
+pub const RawTerminal = struct {
+    saved: c.struct_termios,
+    input_flags: c_int,
+    output_flags: c_int,
+
+    pub fn attributes() !c.struct_termios {
+        var saved: c.struct_termios = undefined;
+        _ = try check(c.tcgetattr(0, &saved), "tcgetattr");
+        return saved;
+    }
+
+    pub fn enter(saved: c.struct_termios) !RawTerminal {
+        var raw = saved;
+        c.cfmakeraw(&raw);
+        _ = try check(c.tcsetattr(0, c.TCSANOW, &raw), "tcsetattr(raw)");
+        errdefer _ = c.tcsetattr(0, c.TCSANOW, &saved);
+        const input_flags = try nonblocking(0, true);
+        errdefer _ = c.fcntl(0, c.F_SETFL, input_flags);
+        return .{ .saved = saved, .input_flags = input_flags, .output_flags = try nonblocking(1, true) };
+    }
+
+    pub fn restore(self: RawTerminal) void {
+        // stdin 和 stdout 可能共享同一个打开文件描述，必须按修改的逆序恢复。
+        _ = c.fcntl(1, c.F_SETFL, self.output_flags);
+        _ = c.fcntl(0, c.F_SETFL, self.input_flags);
+        _ = c.tcsetattr(0, c.TCSANOW, &self.saved);
+    }
+};
 
 pub fn read(fd: c_int, buffer: []u8) !?usize {
     return readFd(fd, buffer, false);
@@ -168,6 +234,14 @@ pub const Size = struct {
         return result;
     }
 
+    // 启动时严格检查尺寸。运行中遇到无效的中间尺寸，等下一次 SIGWINCH。
+    pub fn onResize(fd: c_int) !?Size {
+        return get(fd) catch |err| switch (err) {
+            error.InvalidTerminalSize => null,
+            else => return err,
+        };
+    }
+
     pub fn set(self: Size, fd: c_int) !void {
         try self.validate();
         var size: c.struct_winsize = .{ .ws_row = self.rows, .ws_col = self.cols, .ws_xpixel = 0, .ws_ypixel = 0 };
@@ -191,3 +265,15 @@ pub const Size = struct {
         return result;
     }
 };
+
+test "poll deadline uses the earliest enabled timer and never waits past an expired timer" {
+    var deadline: Deadline = .{};
+    try std.testing.expectEqual(-1, deadline.timeout(1));
+    deadline.include(42);
+    deadline.include(null);
+    deadline.include(24);
+    deadline.include(30);
+    try std.testing.expectEqual(14, deadline.timeout(10));
+    try std.testing.expectEqual(0, deadline.timeout(24));
+    try std.testing.expectEqual(0, deadline.timeout(30));
+}
