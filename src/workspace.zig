@@ -72,6 +72,11 @@ const Pane = struct {
     directory_source: ?usize = null,
     starting: ?struct { fd: c_int, deadline: i64 } = null,
 
+    fn needsHistoryReflow(self: *Pane) bool {
+        return self.reflow_pending and self.term.cols != self.rect.width - 2 and
+            self.term.screens.get(.primary).?.pages.total_rows >= Reflow.min_parallel_rows;
+    }
+
     fn reflow(self: *Pane) !void {
         if (!self.reflow_pending) return;
         try self.stream.handler.resize(.{ .cols = self.rect.width - 2, .rows = self.rect.height - 2 });
@@ -438,9 +443,7 @@ const App = struct {
         for (self.panes.items) |pane| {
             if (!pane.reflow_pending) continue;
             // 短历史和高度变化的处理成本较低。结束同步输出会通知工作区，必须在事件线程处理。
-            if (pane.term.cols == pane.rect.width - 2 or pane.term.modes.get(.synchronized_output) or
-                pane.term.screens.get(.primary).?.pages.total_rows < Reflow.min_parallel_rows)
-            {
+            if (!pane.needsHistoryReflow() or pane.term.modes.get(.synchronized_output)) {
                 try pane.reflow();
                 continue;
             }
@@ -1351,8 +1354,10 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
     const reading = app.output.pending().len < input_high_water;
     for (app.panes.items, 0..) |pane, index| {
         const writing = pane.starting == null and !pane.options_pending and pane.input.pending().len > 0;
+        // 尺寸已通知 PTY。长历史重排前让输出短暂停留在内核，避免每个 SIGWINCH 都打断拖动。
+        const defer_read = pane.needsHistoryReflow();
         const group = PaneFds.init(.{
-            .pty = if (pane.pty_eof) sys.inactive else sys.pollFd(pane.fd, reading, writing),
+            .pty = if (pane.pty_eof) sys.inactive else sys.pollFd(pane.fd, reading and !defer_read, writing),
             .listener = sys.pollFd(pane.listener, true, false),
             .control = sys.pollFd(pane.control orelse -1, true, pane.options_pending),
             .closing = if (pane.closing) |r| sys.pollFd(r.fd, true, r.input.pending().len > 0) else sys.inactive,
@@ -1535,10 +1540,11 @@ fn loop(app: *App, signals: c_int) !void {
         }
         try app.closeRequested();
         if (app.panes.items.len == 0) break;
-        if (app.reflow_at) |until| {
-            if (before >= until) try app.finishReflow();
-        }
-        if (app.dirty and app.output.pending().len == 0 and before >= app.next_frame) {
+        const reflow_due = if (app.reflow_at) |until| before >= until else false;
+        if (reflow_due) {
+            // 先读入重排期间积压的程序输出，避免用旧内容占用下一帧。
+            try app.finishReflow();
+        } else if (app.dirty and app.output.pending().len == 0 and before >= app.next_frame) {
             try app.draw();
             try app.output.flush(1, false);
         }
