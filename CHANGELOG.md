@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.24.1 (2026-12-30)
+
+### Performance
+
+- Dragging pane borders with long scrollback histories is smoother. In a four-pane Codex CLI benchmark with 2,000 lines of history per pane, the 95th percentile for a visible border update fell from 10.601 ms to 1.669 ms.
+- Large bracketed pastes now travel in chunks. In the same test environment, median time to paste 256 KiB fell from 25.982 ms to 5.276 ms in a plain pane and from 26.099 ms to 6.312 ms in a named session.
+
+### Fixed
+
+- Large pastes pause while the foreground program is busy and resume when it reads again. Detaching immediately after a paste preserves the final bytes and the closing paste marker, even if the program prints a burst of output before reading.
+- Other panes stay responsive when a shell closes its terminal before exiting or a session takes time to close. If the backend has not replied after six seconds, the pane displays `SessionCloseTimeout`. The backend may still complete the request when it resumes.
+- A temporary zero or out-of-range terminal size now preserves the workspace until the next valid resize. Exiting imx restores the original blocking mode when input and output share a terminal.
+
 ## 0.24.0 (2026-12-29)
 
 ### Added
