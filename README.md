@@ -319,7 +319,8 @@ List queries run concurrently with a shared one-second deadline. `STATUS` shows 
 | --------------- | ------------------------------------------------------------ |
 | Session names   | 1-64 characters: ASCII letters, digits, dots, underscores, and hyphens; `.` and `..` are reserved |
 | History         | 10,000-line target within a 2 MiB budget, trimmed in complete terminal pages |
-| Terminal size   | Up to 512 columns × 256 rows; the most recent writable connection sets the size |
+| Terminal size   | The latest writable connection sets the size, up to 512 columns × 256 rows. A running workspace keeps the last valid size while the terminal reports zero or exceeds these limits. |
+| Session input queue | 256 KiB per session. Large pastes pause while the foreground program catches up and resume as it reads. |
 | Backend output queues | Per connection: at least 256 KiB, allowing 128 bytes per screen cell, up to 16 MiB; memory is allocated as needed. Connections exceeding the limit are disconnected while the session keeps running |
 | Pane rendering queue | Up to 16 MiB for a complete screen update; rendering waits for queued output to drain |
 
