@@ -13,7 +13,7 @@ comptime {
         @compileError("A full screen exceeds the output budget");
 }
 
-pub const Tag = enum(u16) { attach = 1, list = 2, cat = 3, detach = 4, kill = 5, input = 6, resize = 7, output = 8, ok = 9, failure = 10, done = 11, info = 12, switch_prepare = 13, switch_session = 14, switch_result = 15, switch_commit = 16, switch_cancel = 17, preview = 18, rename = 19, renamed = 20, detach_current = 21, attach_readonly = 22, switch_readonly = 23, preview_scroll = 24, workspace = 25 };
+pub const Tag = enum(u16) { attach = 1, list = 2, cat = 3, detach = 4, kill = 5, input = 6, resize = 7, output = 8, ok = 9, failure = 10, done = 11, info = 12, switch_prepare = 13, switch_session = 14, switch_result = 15, switch_commit = 16, switch_cancel = 17, preview = 18, rename = 19, renamed = 20, detach_current = 21, attach_readonly = 22, switch_readonly = 23, preview_scroll = 24, workspace = 25, workspace_attach = 26, kill_current = 27 };
 pub const Rename = struct { name: []const u8, new_name: []const u8, expected_id: ?[]const u8 = null };
 pub const SessionTarget = struct { name: []const u8, expected_id: []const u8 };
 pub const PreviewOptions = struct { name: []const u8, size: sys.Size };
@@ -46,6 +46,65 @@ pub const Attach = struct {
         return .{ .size = size, .name = name, .cwd = cwd, .shell = shell, .environment = environment };
     }
 };
+// 工作区连接使用独立的请求类型，旧后台只能拒绝，不会忽略预期 ID 后按同名会话连接。
+pub const WorkspaceAttach = struct {
+    mode: Mode,
+    expected_id: []const u8 = "",
+
+    pub const Mode = enum(u8) {
+        new = 1,
+        restore = 2,
+        read = 3,
+        takeover = 4,
+        attach = 5,
+        observe = 6,
+        switch_session = 7,
+
+        pub fn byId(self: Mode) bool {
+            return self == .restore or self == .read or self == .takeover;
+        }
+
+        pub fn readOnly(self: Mode) bool {
+            return self == .read or self == .observe;
+        }
+    };
+
+    pub fn sendRequest(self: WorkspaceAttach, fd: c_int, body: []const u8) !void {
+        if (self.expected_id.len != @as(usize, if (self.mode.byId()) 32 else 0)) return error.InvalidSessionIdentity;
+        const len = 1 + self.expected_id.len + body.len;
+        if (len > max_payload) return error.EnvironmentTooLarge;
+        try sys.writeAll(fd, &header(.workspace_attach, len), true);
+        try sys.writeAll(fd, &.{@backingInt(self.mode)}, true);
+        try sys.writeAll(fd, self.expected_id, true);
+        try sys.writeAll(fd, body, true);
+    }
+
+    pub fn decode(payload: *[]const u8) !WorkspaceAttach {
+        if (payload.len == 0) return error.InvalidMessage;
+        const mode = std.enums.fromInt(Mode, payload.*[0]) orelse return error.InvalidMessage;
+        const start: usize = if (mode.byId()) 33 else 1;
+        if (payload.len < start) return error.InvalidMessage;
+        const result = WorkspaceAttach{ .mode = mode, .expected_id = payload.*[1..start] };
+        payload.* = payload.*[start..];
+        return result;
+    }
+};
+
+pub const WorkspaceReply = struct {
+    id: [32]u8,
+    read_only: bool,
+
+    pub fn encode(self: WorkspaceReply) [33]u8 {
+        return self.id ++ [1]u8{@intFromBool(self.read_only)};
+    }
+
+    pub fn decode(bytes: [33]u8) !WorkspaceReply {
+        if (bytes[32] > 1) return error.InvalidMessage;
+        for (bytes[0..32]) |byte| if (!std.ascii.isHex(byte)) return error.InvalidMessage;
+        return .{ .id = bytes[0..32].*, .read_only = bytes[32] != 0 };
+    }
+};
+
 pub const ListOptions = struct {
     table: bool = false,
     created_format: [:0]const u8 = sys.default_created_format,

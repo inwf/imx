@@ -474,9 +474,11 @@ const Server = struct {
                 client.preview_revision = null;
                 try self.sendPreview(client);
             },
-            .attach, .attach_readonly => {
-                if (client.session != null or client.snapshot != null or msg.payload.len < 5) return error.InvalidMessage;
-                const fields = try protocol.Attach.decode(msg.payload);
+            .attach, .attach_readonly, .workspace_attach => {
+                if (client.session != null or client.snapshot != null) return error.InvalidMessage;
+                var payload = msg.payload;
+                const workspace = if (msg.tag == .workspace_attach) try protocol.WorkspaceAttach.decode(&payload) else null;
+                const fields = try protocol.Attach.decode(payload);
                 client.size = fields.size;
                 if (!std.mem.eql(u8, fields.name, self.cfg.session_name.?)) return error.InvalidSessionName;
                 try config.validateName(fields.name);
@@ -492,8 +494,21 @@ const Server = struct {
                         client.workspace = try self.allocator.dupe(u8, address);
                     }
                 }
-                const read_only = msg.tag == .attach_readonly;
-                const session = self.sessions.get(fields.name) orelse if (read_only) return error.SessionNotFound else try self.create(fields.name, fields.cwd, fields.shell, fields.environment, client.size);
+                // 身份校验、可写连接检查和尺寸变更在同一轮事件内完成。恢复绝不按名称补建会话。
+                const existing = self.sessions.get(fields.name);
+                if (workspace) |request_info| {
+                    if (request_info.mode == .new and existing != null) return error.SessionAlreadyExists;
+                    if (request_info.mode.byId()) {
+                        const target = existing orelse return error.SessionNotFound;
+                        if (!std.mem.eql(u8, request_info.expected_id, &target.identity.id)) return error.SessionNotFound;
+                    }
+                }
+                const create_if_missing = if (workspace) |info| info.mode == .new or info.mode == .switch_session else msg.tag == .attach;
+                const session = existing orelse if (create_if_missing) try self.create(fields.name, fields.cwd, fields.shell, fields.environment, client.size) else return error.SessionNotFound;
+                const read_only = if (workspace) |info|
+                    info.mode.readOnly() or ((info.mode == .restore or info.mode == .attach) and session.leader != null)
+                else
+                    msg.tag == .attach_readonly;
                 if (!read_only) try self.resize(session, client.size);
                 client.snapshot = try terminal.restore(snapshot_allocator, &session.term);
                 client.session = session;
@@ -502,7 +517,10 @@ const Server = struct {
                 if (!read_only) session.leader = client;
                 try session.clients.append(self.allocator, client);
                 if (!read_only and first_writer) try self.focus(session, true);
-                try self.respond(client, .ok, "");
+                if (workspace != null) {
+                    const reply = protocol.WorkspaceReply{ .id = session.identity.id, .read_only = read_only };
+                    try self.respond(client, .ok, &reply.encode());
+                } else try self.respond(client, .ok, "");
                 if (read_only) try self.respond(client, .resize, &(sys.Size{ .cols = session.term.cols, .rows = session.term.rows }).encode());
             },
             .workspace => {
@@ -687,9 +705,9 @@ const Server = struct {
                 client.closing = true;
                 try self.respond(client, .ok, "");
             },
-            .detach, .detach_current => {
+            .detach, .detach_current, .kill, .kill_current => {
                 if (client.session != null) return error.InvalidMessage;
-                const parsed = if (msg.tag == .detach_current) std.json.parseFromSlice(protocol.SessionTarget, self.allocator, msg.payload, .{}) catch |err| {
+                const parsed = if (msg.tag == .detach_current or msg.tag == .kill_current) std.json.parseFromSlice(protocol.SessionTarget, self.allocator, msg.payload, .{}) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     return error.InvalidMessage;
                 } else null;
@@ -698,19 +716,15 @@ const Server = struct {
                 try config.validateName(name);
                 const session = self.sessions.get(name) orelse return error.SessionNotFound;
                 if (parsed) |value| if (!std.mem.eql(u8, value.value.expected_id, &session.identity.id)) return error.SessionNotFound;
-                while (session.clients.items.len > 0) {
-                    const attached = session.clients.items[session.clients.items.len - 1];
-                    try signalClient(attached);
-                    try self.dropClient(attached);
+                if (msg.tag == .kill or msg.tag == .kill_current) {
+                    try self.finishSession(session, true);
+                } else {
+                    while (session.clients.items.len > 0) {
+                        const attached = session.clients.items[session.clients.items.len - 1];
+                        try signalClient(attached);
+                        try self.dropClient(attached);
+                    }
                 }
-                client.closing = true;
-                try self.respond(client, .ok, "");
-            },
-            .kill => {
-                if (client.session != null) return error.InvalidMessage;
-                try config.validateName(msg.payload);
-                const session = self.sessions.get(msg.payload) orelse return error.SessionNotFound;
-                try self.finishSession(session, true);
                 client.closing = true;
                 try self.respond(client, .ok, "");
             },

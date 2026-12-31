@@ -7,7 +7,15 @@ const keyboard = @import("keyboard.zig");
 pub const variable = "IMX_PANE";
 pub const readonly_variable = "IMX_PANE_READ_ONLY";
 pub const workspace_variable = "IMX_WORKSPACE";
-pub const State = struct { session: []const u8, directory: []const u8, detach: keyboard.Binding, read_only: bool = false, reloadable: bool = false };
+pub const State = struct {
+    session: []const u8,
+    directory: []const u8,
+    detach: keyboard.Binding,
+    read_only: bool = false,
+    reloadable: bool = false,
+    session_id: ?[]const u8 = null,
+    requested_read_only: bool = false,
+};
 pub const Options = struct { keybindings: keyboard.Bindings, mouse_enabled: bool };
 
 pub fn supportsReadOnly() bool {
@@ -40,14 +48,16 @@ pub fn connect() !?c_int {
     return fd;
 }
 
-pub fn send(allocator: std.mem.Allocator, fd: c_int, session: []const u8, directory: []const u8, detach: keyboard.Binding, read_only: bool) !void {
-    if (read_only and !supportsReadOnly()) return error.ReadOnlyUnsupportedByWorkspace;
-    const bytes = if (config.env(workspace_variable) != null)
-        try std.json.Stringify.valueAlloc(allocator, State{ .session = session, .directory = directory, .detach = detach, .read_only = read_only, .reloadable = true }, .{})
+pub fn send(allocator: std.mem.Allocator, fd: c_int, state: State) !void {
+    if (state.read_only and !supportsReadOnly()) return error.ReadOnlyUnsupportedByWorkspace;
+    const bytes = if (state.session_id != null)
+        try std.json.Stringify.valueAlloc(allocator, state, .{})
+    else if (config.env(workspace_variable) != null)
+        try std.json.Stringify.valueAlloc(allocator, .{ .session = state.session, .directory = state.directory, .detach = state.detach, .read_only = state.read_only, .reloadable = true }, .{})
     else if (supportsReadOnly())
-        try std.json.Stringify.valueAlloc(allocator, .{ .session = session, .directory = directory, .detach = detach, .read_only = read_only }, .{})
+        try std.json.Stringify.valueAlloc(allocator, .{ .session = state.session, .directory = state.directory, .detach = state.detach, .read_only = state.read_only }, .{})
     else
-        try std.json.Stringify.valueAlloc(allocator, .{ .session = session, .directory = directory, .detach = detach }, .{});
+        try std.json.Stringify.valueAlloc(allocator, .{ .session = state.session, .directory = state.directory, .detach = state.detach }, .{});
     defer allocator.free(bytes);
     try sys.writeAll(fd, bytes, true);
 }

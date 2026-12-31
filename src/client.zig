@@ -112,7 +112,7 @@ fn attachPayload(allocator: std.mem.Allocator, io: std.Io, name: []const u8) ![]
     return payload.toOwnedSlice(allocator);
 }
 
-fn acknowledgement(allocator: std.mem.Allocator, fd: c_int) !?[]u8 {
+fn acknowledgement(allocator: std.mem.Allocator, fd: c_int, reply: []u8) !?[]u8 {
     var header: [8]u8 = undefined;
     try sys.readExact(fd, &header);
     const response = try protocol.decodeHeader(&header);
@@ -122,21 +122,69 @@ fn acknowledgement(allocator: std.mem.Allocator, fd: c_int) !?[]u8 {
         try sys.readExact(fd, text);
         return text;
     }
-    if (response.tag != .ok or response.len != 0) return error.InvalidMessage;
+    if (response.tag != .ok or response.len != reply.len) return error.InvalidMessage;
+    try sys.readExact(fd, reply);
     return null;
 }
 
 fn requireAcknowledgement(allocator: std.mem.Allocator, fd: c_int, switching: bool, read_only: bool) !void {
-    if (try acknowledgement(allocator, fd)) |failure| {
+    if (try acknowledgement(allocator, fd, &.{})) |failure| {
         defer allocator.free(failure);
         if (read_only and std.mem.eql(u8, failure, "InvalidMessage")) return error.ReadOnlyUnsupportedByBackend;
         if (switching and std.mem.eql(u8, failure, "InvalidMessage")) return error.SwitchUnsupportedByBackend;
-        try sys.writeAll(2, "imx: ", false);
-        try sys.writeAll(2, failure, false);
-        try sys.writeAll(2, "\n", false);
-        return error.RequestFailed;
+        return report(failure);
     }
 }
+
+fn report(failure: []const u8) !void {
+    try sys.writeAll(2, "imx: ", false);
+    try sys.writeAll(2, failure, false);
+    try sys.writeAll(2, "\n", false);
+    return error.RequestFailed;
+}
+
+const Attachment = struct {
+    requested_read_only: bool,
+    workspace: ?protocol.WorkspaceReply = null,
+
+    fn connect(self: *Attachment, allocator: std.mem.Allocator, fd: c_int, payload: []const u8, managed: ?protocol.WorkspaceAttach) !?[]u8 {
+        if (self.requested_read_only and !pane_context.supportsReadOnly()) return error.ReadOnlyUnsupportedByWorkspace;
+        var response: [33]u8 = undefined;
+        if (managed) |request| {
+            try request.sendRequest(fd, payload);
+        } else try protocol.send(fd, if (self.requested_read_only) .attach_readonly else .attach, payload);
+        if (try acknowledgement(allocator, fd, if (managed != null) &response else &.{})) |failure| {
+            if ((managed != null or self.requested_read_only) and std.mem.eql(u8, failure, "InvalidMessage")) {
+                allocator.free(failure);
+                return if (managed != null) error.WorkspaceUnsupportedByBackend else error.ReadOnlyUnsupportedByBackend;
+            }
+            return failure;
+        }
+        if (managed) |request| {
+            const reply = try protocol.WorkspaceReply.decode(response);
+            if (request.mode.byId() and !std.mem.eql(u8, &reply.id, request.expected_id)) return error.SessionNotFound;
+            if (self.requested_read_only and !reply.read_only) return error.InvalidMessage;
+            self.workspace = reply;
+        }
+        return null;
+    }
+
+    fn readOnly(self: *const Attachment) bool {
+        return if (self.workspace) |reply| reply.read_only else self.requested_read_only;
+    }
+
+    fn notify(self: *const Attachment, allocator: std.mem.Allocator, context: c_int, name: []const u8, directory: []const u8, detach: keyboard.Binding) !void {
+        try pane_context.send(allocator, context, .{
+            .session = name,
+            .directory = directory,
+            .detach = detach,
+            .read_only = self.readOnly(),
+            .reloadable = true,
+            .session_id = if (self.workspace) |*reply| &reply.id else null,
+            .requested_read_only = self.requested_read_only,
+        });
+    }
+};
 
 pub fn switchSession(allocator: std.mem.Allocator, io: std.Io, root: *const config.Config, source: []const u8, name: []const u8, read_only: bool) !void {
     const fd = try connection.open(allocator, io, root, source, false);
@@ -155,8 +203,7 @@ pub fn switchSession(allocator: std.mem.Allocator, io: std.Io, root: *const conf
 
 const SwitchAttempt = union(enum) { ready: c_int, failed: []u8 };
 
-fn prepareSwitch(allocator: std.mem.Allocator, io: std.Io, root: *const config.Config, bytes: []const u8, read_only: bool) !SwitchAttempt {
-    if (read_only and !pane_context.supportsReadOnly()) return error.ReadOnlyUnsupportedByWorkspace;
+fn prepareSwitch(allocator: std.mem.Allocator, io: std.Io, root: *const config.Config, bytes: []const u8, managed: bool, next: *Attachment) !SwitchAttempt {
     const workspace = config.env(pane_context.workspace_variable);
     const payload = if (workspace) |address|
         try std.fmt.allocPrint(allocator, "{s}" ++ pane_context.workspace_variable ++ "={s}\x00", .{ bytes, address })
@@ -172,12 +219,8 @@ fn prepareSwitch(allocator: std.mem.Allocator, io: std.Io, root: *const config.C
     errdefer sys.close(fd);
     const size = try sys.Size.get(0);
     @memcpy(payload[0..4], &size.encode());
-    try protocol.send(fd, if (read_only) .attach_readonly else .attach, payload);
-    if (try acknowledgement(allocator, fd)) |failure| {
-        if (read_only and std.mem.eql(u8, failure, "InvalidMessage")) {
-            allocator.free(failure);
-            return error.ReadOnlyUnsupportedByBackend;
-        }
+    const mode: ?protocol.WorkspaceAttach = if (managed) .{ .mode = if (next.requested_read_only) .observe else .switch_session } else null;
+    if (try next.connect(allocator, fd, payload, mode)) |failure| {
         sys.close(fd);
         return .{ .failed = failure };
     }
@@ -186,21 +229,22 @@ fn prepareSwitch(allocator: std.mem.Allocator, io: std.Io, root: *const config.C
     return .{ .ready = fd };
 }
 
-pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, initial_fd: c_int, name: []const u8, root: *const config.Config, records: *const registry.Registry, preferences: settings.Settings, initially_read_only: bool) !void {
+pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, initial_fd: c_int, name: []const u8, root: *const config.Config, records: *const registry.Registry, preferences: settings.Settings, read_only: bool, managed: ?protocol.WorkspaceAttach) !void {
     var bindings = preferences.keybindings;
     var mouse_enabled = preferences.mouse_enabled;
     var fd = initial_fd;
     defer sys.close(fd);
-    if (initially_read_only and !pane_context.supportsReadOnly()) return error.ReadOnlyUnsupportedByWorkspace;
+    var attached = Attachment{ .requested_read_only = read_only };
     const payload = try attachPayload(allocator, io, name);
     defer allocator.free(payload);
-    try protocol.send(fd, if (initially_read_only) .attach_readonly else .attach, payload);
-    try requireAcknowledgement(allocator, fd, false, initially_read_only);
+    if (try attached.connect(allocator, fd, payload, managed)) |failure| {
+        defer allocator.free(failure);
+        return report(failure);
+    }
     const pane = try pane_context.connect();
     defer if (pane) |context| sys.close(context);
     const reloadable = pane != null and config.env(pane_context.workspace_variable) != null;
     if (reloadable) _ = try sys.nonblocking(pane.?, true);
-    if (pane) |context| try pane_context.send(allocator, context, name, root.path, bindings.detach, initially_read_only);
     try sys.socketTimeout(fd, 0);
     const signal = try sys.signalFd(&.{ c.SIGWINCH, c.SIGTERM, c.SIGHUP, c.SIGINT });
     defer sys.close(signal);
@@ -214,6 +258,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
             if (err != error.ConnectionClosed) std.process.exit(1);
         };
     }
+    if (pane) |context| try attached.notify(allocator, context, name, root.path, bindings.detach);
     try records.unlock();
     var input: protocol.Queue = .{};
     defer input.deinit(allocator);
@@ -221,7 +266,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
     defer output.deinit(allocator);
     var viewer: ?readonly.View = null;
     defer if (viewer) |*view| view.deinit();
-    if (initially_read_only) {
+    if (attached.readOnly()) {
         viewer = try readonly.View.init(allocator, io, environ, name);
         try viewer.?.start(&output, mouse_enabled);
     }
@@ -229,9 +274,11 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
     defer reader.deinit(allocator);
     var connected = true;
     var detaching = false;
-    var keys: keyboard.Input = .{ .bindings = bindings, .report_events = initially_read_only };
+    var received_total: u64 = 0;
+    var drain_to: ?u64 = null;
+    var keys: keyboard.Input = .{ .bindings = bindings, .report_events = attached.readOnly() };
     var prepared: ?c_int = null;
-    var prepared_read_only = false;
+    var pending_attachment: Attachment = undefined;
     defer if (prepared) |next| sys.close(next);
     var prepared_name: ?[]u8 = null;
     defer if (prepared_name) |value| allocator.free(value);
@@ -300,6 +347,10 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
             var buffer: [8192]u8 = undefined;
             while (try sys.read(pane.?, &buffer)) |n| {
                 if (n == 0) return;
+                if (managed != null and n == 13 and std.mem.eql(u8, buffer[0..5], "drain")) {
+                    drain_to = std.mem.readInt(u64, buffer[5..13], .little);
+                    break;
+                }
                 const options = try std.json.parseFromSlice(pane_context.Options, allocator, buffer[0..n], .{});
                 defer options.deinit();
                 bindings = options.value.keybindings;
@@ -314,6 +365,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
             var buffer: [keyboard.Input.read_size]u8 = undefined;
             if (try sys.readPty(0, &buffer)) |n| {
                 if (n == 0) return;
+                received_total += n;
                 const received = try sys.monotonicMilliseconds();
                 if (viewer) |*view| {
                     var remaining: []const u8 = buffer[0..n];
@@ -335,6 +387,15 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                 }
             }
         }
+        // 控制消息和 PTY 使用不同的通道。切换工作区时需要等到已写入 PTY 的输入全部到达。
+        if (drain_to) |target| {
+            if (received_total >= target) {
+                const pending = keys.takePending();
+                if (viewer == null and pending.len != 0) try input.message(allocator, .input, pending);
+                detaching = true;
+                drain_to = null;
+            }
+        }
         if (pollfds.get(.server).revents & c.POLLIN != 0) {
             connected = reader.receive(allocator, fd) catch |err| switch (err) {
                 error.ConnectionClosed => false,
@@ -349,14 +410,14 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                     .renamed => {
                         try config.validateName(msg.payload);
                         if (viewer) |*view| try view.rename(msg.payload);
-                        if (pane) |context| try pane_context.send(allocator, context, msg.payload, root.path, bindings.detach, viewer != null);
+                        if (pane) |context| try attached.notify(allocator, context, msg.payload, root.path, bindings.detach);
                     },
                     .switch_session, .switch_readonly => {
                         if (prepared != null) return error.InvalidMessage;
                         const pending = keys.takePending();
                         if (viewer == null and pending.len != 0) try input.message(allocator, .input, pending);
-                        prepared_read_only = msg.tag == .switch_readonly;
-                        const attempt = prepareSwitch(allocator, io, root, msg.payload, prepared_read_only) catch |err| {
+                        pending_attachment = .{ .requested_read_only = msg.tag == .switch_readonly };
+                        const attempt = prepareSwitch(allocator, io, root, msg.payload, managed != null, &pending_attachment) catch |err| {
                             if (err == error.OutOfMemory) return err;
                             try input.message(allocator, .switch_result, @errorName(err));
                             continue;
@@ -381,12 +442,13 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                         sys.close(fd);
                         fd = next;
                         prepared = null;
-                        if (pane) |context| try pane_context.send(allocator, context, prepared_name.?, root.path, bindings.detach, prepared_read_only);
+                        attached = pending_attachment;
+                        if (pane) |context| try attached.notify(allocator, context, prepared_name.?, root.path, bindings.detach);
                         if (viewer) |*view| view.deinit();
                         viewer = null;
                         output.deinit(allocator);
                         output = .{};
-                        if (prepared_read_only) {
+                        if (attached.readOnly()) {
                             viewer = try readonly.View.init(allocator, io, environ, prepared_name.?);
                             try viewer.?.start(&output, mouse_enabled);
                         } else try output.append(allocator, display.reset);
@@ -396,7 +458,7 @@ pub fn attach(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Env
                         reader = .{};
                         input.deinit(allocator);
                         input = .{};
-                        keys = .{ .bindings = bindings, .report_events = prepared_read_only };
+                        keys = .{ .bindings = bindings, .report_events = attached.readOnly() };
                         connected = true;
                         continue :client_loop;
                     },

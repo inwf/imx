@@ -40,7 +40,11 @@ fn execute(init: std.process.Init.Minimal) !void {
         if (args.len != 4) return error.InvalidArguments;
         return completion.run(allocator, io, args[2], args[3]);
     }
-    var invocation = switch (try cli.parse(allocator, args[1..])) {
+    const managed = if (args.len > 1 and std.mem.eql(u8, args[1], "__workspace")) try workspaceRequest(args[2..]) else null;
+    var invocation: cli.Invocation = if (managed) |request| .{
+        .command = if (request.mode.readOnly()) .read else .attach,
+        .name = if (request.mode == .new) "" else if (request.mode.byId()) try identity.resolve(arena.allocator(), request.expected_id) else args[3],
+    } else switch (try cli.parse(allocator, args[1..])) {
         .help => |target| return cli.help(allocator, target),
         .version => return sys.writeAll(1, "imx " ++ version ++ "\n", false),
         .run => |value| value,
@@ -57,6 +61,7 @@ fn execute(init: std.process.Init.Minimal) !void {
         .uninstall => return uninstall.run(allocator, io, args[0]),
         .update => return update.run(allocator, io, init.environ, invocation.update_mode),
         .reload => return @import("reload.zig").run(allocator, io),
+        .ws => return @import("workspace_commands.zig").run(allocator, io, init.environ, invocation),
         .attach, .read => .attach,
         .list, .ls => .list,
         .cat => .cat,
@@ -68,7 +73,8 @@ fn execute(init: std.process.Init.Minimal) !void {
     const read_only = invocation.command == .read;
     const source = if (tag == .attach or tag == .detach or invocation.rename_current) try identity.current(arena.allocator()) else null;
     const name = if (tag == .detach or invocation.rename_current) source orelse return cli.fail(allocator, "Run 'imx {s}' inside a session (NotInsideSession).", .{@tagName(invocation.command)}) else invocation.name;
-    if (tag != .list) config.validateName(name) catch |err| return cli.fail(allocator, "Invalid session name '{s}': use 1-64 ASCII letters, digits, dots, underscores or hyphens; '.' and '..' are reserved ({s}).", .{ name, @errorName(err) });
+    const new_shell = managed != null and managed.?.mode == .new;
+    if (tag != .list and !new_shell) config.validateName(name) catch |err| return cli.fail(allocator, "Invalid session name '{s}': use 1-64 ASCII letters, digits, dots, underscores or hyphens; '.' and '..' are reserved ({s}).", .{ name, @errorName(err) });
     if (invocation.new_name) |value| config.validateName(value) catch |err| return cli.fail(allocator, "Invalid session name '{s}': use 1-64 ASCII letters, digits, dots, underscores or hyphens; '.' and '..' are reserved ({s}).", .{ value, @errorName(err) });
     if (tag == .attach) {
         if (sys.c.isatty(0) == 0 or sys.c.isatty(1) == 0) return error.TerminalRequired;
@@ -86,7 +92,8 @@ fn execute(init: std.process.Init.Minimal) !void {
         try records.unlock();
         return @import("workspace.zig").run(allocator, io, init.environ, if (plain_shell) null else name, preferences, read_only);
     }
-    if (tag == .attach and !read_only) {
+    // 恢复已有窗格不需要修改 shell 初始化文件，也无需争用集成锁。
+    if (tag == .attach and !read_only and (managed == null or new_shell)) {
         try records.lockIntegration();
         try shell.synchronize(allocator, io, &records, preferences.show_session, config.env("SHELL") orelse "/bin/sh");
     }
@@ -108,8 +115,10 @@ fn execute(init: std.process.Init.Minimal) !void {
             return client.switchSession(allocator, io, &root, current, name, read_only);
         }
     }
-    const fd = try connection.open(allocator, io, &root, name, tag == .attach and !read_only);
-    if (tag == .attach) return client.attach(allocator, io, init.environ, fd, name, &root, &records, preferences, read_only);
+    var name_buffer: [64]u8 = undefined;
+    const fresh = if (new_shell) try connection.newShell(allocator, io, &root, &name_buffer) else null;
+    const fd = if (fresh) |endpoint| endpoint.fd else try connection.open(allocator, io, &root, name, tag == .attach and !read_only and managed == null);
+    if (tag == .attach) return client.attach(allocator, io, init.environ, fd, if (fresh) |endpoint| endpoint.name else name, &root, &records, preferences, read_only, managed);
     defer sys.close(fd);
     if (tag == .rename) {
         const payload = try std.json.Stringify.valueAlloc(arena.allocator(), protocol.Rename{ .name = name, .new_name = invocation.new_name.?, .expected_id = if (invocation.rename_current) config.env(identity.variable) else null }, .{});
@@ -122,6 +131,14 @@ fn execute(init: std.process.Init.Minimal) !void {
     return client.command(allocator, fd, tag, name, preferences.createdFormat());
 }
 
+fn workspaceRequest(args: []const [:0]const u8) !protocol.WorkspaceAttach {
+    if (args.len == 0 or config.env(pane.variable) == null or config.env(pane.workspace_variable) == null or
+        config.env(identity.variable) != null or config.env("IMX_SESSION") != null) return error.InvalidArguments;
+    const mode = std.meta.stringToEnum(protocol.WorkspaceAttach.Mode, args[0]) orelse return error.InvalidArguments;
+    if (mode == .switch_session or args.len != @as(usize, if (mode == .new) 1 else 2)) return error.InvalidArguments;
+    return .{ .mode = mode, .expected_id = if (mode.byId()) args[1] else "" };
+}
+
 test {
     _ = @import("keyboard.zig");
     _ = @import("terminal.zig");
@@ -130,5 +147,7 @@ test {
     _ = @import("update.zig");
     _ = @import("pane_render.zig");
     _ = @import("pane_layout.zig");
+    _ = @import("workspace_store.zig");
+    _ = @import("workspace.zig");
     _ = @import("preview.zig");
 }
