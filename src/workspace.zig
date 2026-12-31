@@ -963,7 +963,8 @@ pub const App = struct {
     pub fn showDrainPrompt(self: *App) !void {
         try display.writeControl(unfinishedCharacter(self.output.pending()));
         self.output.clear();
-        try display.writeControl("\x18\x1b\\\x1b[?2026l" ++ display.reset_keyboard ++ "\x1b[0m\r\nSending pending input. Ctrl+C to discard and exit.");
+        // 等待退出时直接读取 Ctrl+C 字节，先关闭 Kitty 键盘协议和 xterm modifyOtherKeys。
+        try display.writeControl("\x18\x1b\\\x1b[?2026l" ++ display.reset_keyboard ++ "\x1b[>4;0m\x1b[0m\r\nSending pending input. Ctrl+C to discard and exit.");
     }
 
     fn finishDisplay(self: *App) !void {

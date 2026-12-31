@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import fcntl
+import io
 import json
 import os
 import socket
@@ -209,8 +210,13 @@ def test_switch_workspace_drains_a_large_paste(sessions, output_bytes, delay):
 @pytest.mark.parametrize("cancel", [False, True])
 def test_exit_with_pending_paste_waits_for_delivery_or_explicit_cancel(sessions, cancel):
     with switch_with_pending_paste(sessions) as (child, packet):
+        output = io.StringIO()
+        child.logfile_read = output
         child.send("\x1bsl")
         child.expect_screen("Ctrl+C to discard", timeout=4)
+        # xterm 在 modifyOtherKeys 模式下把 Ctrl+C 编码为 CSI 27;5;99~。
+        before_prompt = output.getvalue().partition("Ctrl+C to discard")[0]
+        assert before_prompt.rfind("\x1b[>4;0m") > before_prompt.rfind("\x1b[>4;2m")
         if cancel:
             child.send("\x03")
             child.expect(pexpect.EOF, timeout=3)
