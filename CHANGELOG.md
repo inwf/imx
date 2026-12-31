@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.24.2 (2027-01-01)
+
+### Added
+
+- Run `imx ws dev` to create or reopen a workspace. imx saves pane positions, proportions, focus and session references. Run `imx ws` to list workspaces and `imx ws leave` to leave your sessions running.
+- Press **Alt+S** to preview workspaces. Press **Tab** to add an existing session to the right with **Enter** or below with **D**. A session can appear in several workspaces, each with its own layout.
+- The workspace name appears in the center of the bottom border. Configure `workspace.show_name` and `workspace.name_color`, then run `imx reload` to apply changes.
+- A second terminal opens the same workspace read-only. Use `imx ws takeover dev` to take control. Switching workspaces lets pending pastes finish in the background.
+
+### Upgrading
+
+- **Alt+W** still asks for confirmation by default before terminating a writable session, which closes it everywhere. Use `Alt+\` to detach only the current connection.
+- Sessions started by earlier versions remain accessible through `imx attach`. Create new sessions with this version to use workspace restore. After a host restart, saved layouts reopen with placeholders for ended sessions.
+
 ## 0.24.1 (2026-12-30)
 
 ### Performance
