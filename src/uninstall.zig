@@ -406,6 +406,19 @@ pub fn run(allocator: Allocator, io: std.Io, invocation: []const u8) !void {
     var plan: Plan = .{ .allocator = allocator, .io = io };
     defer plan.deinit();
     try plan.registrations(&records);
+    const workspaces = try @import("workspace_store.zig").inactive(arena.allocator(), io);
+    defer if (workspaces) |state| state.dir.close(io);
+    if (workspaces) |state| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buffer[0..try state.dir.realPath(io, &buffer)];
+        for (state.layouts) |name| {
+            for ([_][]const u8{ ".json", ".lock" }) |suffix| {
+                const filename = try std.fmt.allocPrint(arena.allocator(), "{s}/{s}{s}", .{ path, name, suffix });
+                try plan.addFile(filename, false);
+            }
+        }
+        try plan.addDirectory(path, false);
+    }
     const current = try config.runtimePath(allocator);
     defer allocator.free(current);
     try plan.addRuntime(current);
