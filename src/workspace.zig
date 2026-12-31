@@ -91,7 +91,6 @@ pub const Pane = struct {
     inactive: ?view.Inactive = null,
     written: u64 = 0,
     drain_sent: bool = false,
-    retire_deadline: i64 = 0,
     rect: Rect,
     term: vt.Terminal,
     stream: Stream,
@@ -961,6 +960,12 @@ pub const App = struct {
         for (0..self.size.cols) |col| self.vx.screen.writeCell(@intCast(col), row, .{ .char = .{ .grapheme = if (col < text.len) text[col..][0..1] else " " }, .style = style });
     }
 
+    pub fn showDrainPrompt(self: *App) !void {
+        try display.writeControl(unfinishedCharacter(self.output.pending()));
+        self.output.clear();
+        try display.writeControl("\x18\x1b\\\x1b[?2026l" ++ display.reset_keyboard ++ "\x1b[0m\r\nSending pending input. Ctrl+C to discard and exit.");
+    }
+
     fn finishDisplay(self: *App) !void {
         defer {
             // 关闭最后一个窗格或最终重绘超时，也可能停在一个多字节字符中间。
@@ -1541,11 +1546,11 @@ fn runInterface(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
     try app.vx.resize(allocator, &app.frame_writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
     try app.output.append(allocator, app.frame_writer.written());
     try app.arrange();
-    loop(&app, signals) catch |err| {
-        switching.shutdown(&app) catch {};
+    const reason = loop(&app, signals) catch |err| {
+        switching.shutdown(&app, signals, .interrupted) catch {};
         return err;
     };
-    try switching.shutdown(&app);
+    try switching.shutdown(&app, signals, reason);
 }
 
 const WorkspaceFds = std.enums.EnumArray(enum { signals, input, output, listener, reload, store_error }, c.struct_pollfd);
@@ -1579,7 +1584,7 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
     }
     const end = fds.len - if (app.picker) |*picker| picker.pollCount() else 0;
     if (app.picker) |*picker| picker.preparePoll(fds[end..], &deadline);
-    switching.prepareRetiring(app, fds[end - app.retiring.items.len * 2 .. end], &deadline);
+    switching.prepareRetiring(app, fds[end - app.retiring.items.len * 2 .. end]);
     if (app.resize_drag == null or app.resize_drag.?.capture == null) deadline.include(app.save_at);
     deadline.include(app.keys.deadline);
     deadline.include(app.reflow_at);
@@ -1784,7 +1789,7 @@ fn processPane(app: *App, index: usize, events: PaneFds, now: i64) !PaneResult {
     return .active;
 }
 
-fn loop(app: *App, signals: c_int) !void {
+fn loop(app: *App, signals: c_int) !switching.Exit {
     const allocator = app.allocator;
     const listener = app.reload_listener;
     var fds: std.ArrayList(c.struct_pollfd) = .empty;
@@ -1793,7 +1798,7 @@ fn loop(app: *App, signals: c_int) !void {
         const before = try sys.monotonicMilliseconds();
         _ = try listener.poll(allocator, 0, 0, before);
         if ((app.leaving and listener.request == null) or app.panes.items.len == 0) {
-            if (app.plain == null) return;
+            if (app.plain == null) return .normal;
             try switching.restorePlain(app);
             continue;
         }
@@ -1801,7 +1806,7 @@ fn loop(app: *App, signals: c_int) !void {
         for (app.panes.items, 0..) |pane, index| {
             if (pane.pty_eof and pane.exit_status != null and pane.closing == null) {
                 if (!try app.finishPane(index)) {
-                    if (app.plain == null) return;
+                    if (app.plain == null) return .normal;
                     try switching.restorePlain(app);
                 }
                 continue :event_loop;
@@ -1830,11 +1835,11 @@ fn loop(app: *App, signals: c_int) !void {
             if (picker.processPoll(fds.items[preview_offset..], now)) app.dirty = true;
         }
         try updateTimers(app, now);
-        if (events.get(.signals).revents & c.POLLIN != 0 and !try processSignals(app, signals)) return;
-        if (events.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return;
+        if (events.get(.signals).revents & c.POLLIN != 0 and !try processSignals(app, signals)) return .interrupted;
+        if (events.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return .interrupted;
         if (events.get(.output).revents & c.POLLOUT != 0) try app.output.flush(1, false);
         if (events.get(.store_error).revents & c.POLLIN != 0) app.store.?.check() catch |err| try app.workspaceError(err);
-        switching.processRetiring(app, fds.items[retiring_offset..preview_offset], now);
+        switching.processRetiring(app, fds.items[retiring_offset..preview_offset]);
         if (try listener.poll(allocator, events.get(.listener).revents, events.get(.reload).revents, now)) {
             try switching.handleRequest(app);
             continue;
@@ -1857,7 +1862,7 @@ fn loop(app: *App, signals: c_int) !void {
         };
         // 重排历史期间可能已有新的鼠标坐标到达，绘制前再检查一次非阻塞输入。
         if (input.revents & (c.POLLIN | c.POLLHUP) != 0 or (app.resize_drag != null and input.events & c.POLLIN != 0)) {
-            if (!try app.readInput(try sys.monotonicMilliseconds())) return;
+            if (!try app.readInput(try sys.monotonicMilliseconds())) return .interrupted;
         }
     }
 }

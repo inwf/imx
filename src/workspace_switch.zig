@@ -29,13 +29,12 @@ pub const Plain = struct {
 pub fn restorePlain(app: *App) !void {
     const parked = app.plain.?;
     const gap = app.geometry.gap;
-    const now = try sys.monotonicMilliseconds();
     try app.retiring.ensureUnusedCapacity(app.allocator, app.panes.items.len);
     app.cancelResize();
     try flush(app);
     app.cancelSelection();
     closePicker(app);
-    for (app.panes.items) |pane| retire(app, pane, now);
+    for (app.panes.items) |pane| retire(app, pane);
     app.panes.deinit(app.allocator);
     app.geometry.deinit(app.allocator);
     app.store.?.deinit();
@@ -160,7 +159,6 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
         if (start == .inactive) pane.inactive = .ended;
         try pane.binding.set(record.session, record.session_id, record.read_only);
     }
-    const now = try sys.monotonicMilliseconds();
     app.cancelSelection();
     app.mouse_pane = null;
     app.selection_drag = null;
@@ -175,7 +173,7 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
         app.plain = .{ .panes = app.panes, .geometry = app.geometry, .focused = app.focused, .zoomed = previous_zoom };
     } else {
         for (app.panes.items) |old| {
-            if (std.mem.indexOfScalar(*Pane, panes.items, old) == null) retire(app, old, now);
+            if (std.mem.indexOfScalar(*Pane, panes.items, old) == null) retire(app, old);
         }
         app.panes.deinit(allocator);
         app.geometry.deinit(allocator);
@@ -211,24 +209,22 @@ fn reusable(app: *const App, claimed: []const *Pane, id: []const u8, observe: bo
     return null;
 }
 
-fn retire(app: *App, pane: *Pane, now: i64) void {
+fn retire(app: *App, pane: *Pane) void {
     if (pane.control == null or pane.pty_eof or pane.pid == 0) return pane.deinit();
-    pane.retire_deadline = now + 10000;
     app.retiring.appendAssumeCapacity(pane);
 }
 
-pub fn prepareRetiring(app: *App, events: []c.struct_pollfd, deadline: *sys.Deadline) void {
+pub fn prepareRetiring(app: *App, events: []c.struct_pollfd) void {
     for (app.retiring.items, 0..) |pane, i| {
         const writing = pane.input.pending().len != 0;
         events[2 * i] = sys.pollFd(pane.fd, true, writing);
         events[2 * i + 1] = sys.pollFd(pane.control.?, false, !writing and !pane.drain_sent);
-        deadline.include(pane.retire_deadline);
     }
 }
 
 // 先排空客户端 PTY 里的粘贴，再让连接进程将已读的输入送完。慢会话不阻塞下一屏。
 fn drain(pane: *Pane, pty: c_short, control: c_short) !bool {
-    if (control & (c.POLLHUP | c.POLLERR) != 0 or pty & (c.POLLHUP | c.POLLERR) != 0) return true;
+    if ((control | pty) & (c.POLLHUP | c.POLLERR | c.POLLNVAL) != 0) return true;
     if (pty & c.POLLIN != 0) {
         var buffer: [16384]u8 = undefined;
         if (try sys.readPty(pane.fd, &buffer)) |n| if (n == 0) return true;
@@ -243,36 +239,65 @@ fn drain(pane: *Pane, pty: c_short, control: c_short) !bool {
     return false;
 }
 
-pub fn processRetiring(app: *App, events: []const c.struct_pollfd, now: i64) void {
+pub fn processRetiring(app: *App, events: []const c.struct_pollfd) void {
     var i = app.retiring.items.len;
     while (i > 0) {
         i -= 1;
         const pane = app.retiring.items[i];
-        if (now >= pane.retire_deadline or (drain(pane, events[2 * i].revents, events[2 * i + 1].revents) catch true)) {
+        if (drain(pane, events[2 * i].revents, events[2 * i + 1].revents) catch true) {
             _ = app.retiring.swapRemove(i);
             pane.deinit();
         }
     }
 }
 
-pub fn shutdown(app: *App) !void {
-    if (app.store == null) return;
-    app.cancelResize();
+pub const Exit = enum { normal, interrupted };
+
+pub fn shutdown(app: *App, signals: c_int, reason: Exit) !void {
+    if (app.store != null) app.cancelResize();
+    // 即使存档失败也要把已接受的输入送完。
     const saved = flush(app);
-    try app.retiring.ensureUnusedCapacity(app.allocator, app.panes.items.len);
-    const now = try sys.monotonicMilliseconds();
-    for (app.panes.items) |pane| retire(app, pane, now);
-    app.panes.clearRetainingCapacity();
-    const events = try app.allocator.alloc(c.struct_pollfd, app.retiring.items.len * 2);
-    defer app.allocator.free(events);
-    while (app.retiring.items.len > 0) {
-        const active = events[0 .. app.retiring.items.len * 2];
-        var deadline: sys.Deadline = .{};
-        prepareRetiring(app, active, &deadline);
-        _ = try deadline.poll(active, "poll(workspace drain)");
-        processRetiring(app, active, try sys.monotonicMilliseconds());
+    if (app.store != null) {
+        try app.retiring.ensureUnusedCapacity(app.allocator, app.panes.items.len);
+        for (app.panes.items) |pane| retire(app, pane);
+        app.panes.clearRetainingCapacity();
     }
+    // 返回普通分屏后也可能有尚未送完的输入。正常退出时只要终端仍在，就允许用户等待或取消。
+    if (app.retiring.items.len != 0) try waitForDrains(app, signals, reason);
     return saved;
+}
+
+fn waitForDrains(app: *App, signals: c_int, reason: Exit) !void {
+    const events = try app.allocator.alloc(c.struct_pollfd, 2 + app.retiring.items.len * 2);
+    defer app.allocator.free(events);
+    const delay_ms: i64 = if (reason == .normal) 1000 else 10000;
+    var deadline: sys.Deadline = .{ .at = try sys.monotonicMilliseconds() + delay_ms };
+    while (app.retiring.items.len > 0) {
+        if (deadline.timeout(try sys.monotonicMilliseconds()) == 0) {
+            // 终端已断开或进程被终止时才限制清理时间，避免遗留无法交互的客户端。
+            if (reason == .interrupted) return error.PendingInputDiscarded;
+            try app.showDrainPrompt();
+            deadline = .{};
+        }
+        const active = events[0 .. 2 + app.retiring.items.len * 2];
+        active[0] = sys.pollFd(signals, true, false);
+        active[1] = if (deadline.at == null) sys.pollFd(0, true, false) else sys.inactive;
+        prepareRetiring(app, active[2..]);
+        _ = try deadline.poll(active, "poll(workspace drain)");
+        processRetiring(app, active[2..]);
+        if (app.retiring.items.len == 0) break;
+        if (active[0].revents & c.POLLIN != 0) {
+            var info: c.struct_signalfd_siginfo = undefined;
+            while ((try sys.read(signals, std.mem.asBytes(&info))) != null) {
+                if (info.ssi_signo != c.SIGCHLD and info.ssi_signo != c.SIGWINCH) return error.PendingInputDiscarded;
+            }
+        }
+        if (active[1].revents != 0) {
+            var buffer: [256]u8 = undefined;
+            const n = try sys.readPty(0, &buffer) orelse continue;
+            if (n == 0 or std.mem.indexOfScalar(u8, buffer[0..n], 3) != null) return error.PendingInputDiscarded;
+        }
+    }
 }
 
 pub fn finishManaged(app: *App, pane: *Pane, status: c_int) !bool {

@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import struct
+import time
 import uuid
 
 import pexpect
@@ -167,8 +168,8 @@ def test_reused_name_cannot_restore_or_close_an_unrelated_session(sessions):
     assert "ALIVE" in sessions.command(replacement, "printf 'ALIVE\\n'")
 
 
-@pytest.mark.parametrize("output_bytes", [0, 512 * 1024], ids=["read-first", "write-first"])
-def test_switch_workspace_drains_a_large_paste(sessions, output_bytes):
+@contextmanager
+def switch_with_pending_paste(sessions, output_bytes=0):
     other = spawn_workspace(sessions, "ops")
     other.expect_prompt()
     leave(other)
@@ -182,12 +183,42 @@ def test_switch_workspace_drains_a_large_paste(sessions, output_bytes):
     try:
         child.send(packet + "\x1b]")
         child.wait_screen(lambda: "[ops]" in child.screen.display[-1])
+        child.expect_screen("0: shell-1")
+        yield child, packet
     finally:
         (sessions.path / "drain").touch()
+
+
+@pytest.mark.parametrize("output_bytes,delay", [(0, 0), (512 * 1024, 0), (0, 12)],
+                         ids=["read-first", "write-first", "reader-paused"])
+def test_switch_workspace_drains_a_large_paste(sessions, output_bytes, delay):
+    with switch_with_pending_paste(sessions, output_bytes) as (child, packet):
+        if delay:
+            # 旧连接曾在切换 10 秒后被强制关闭。期间新工作区必须能处理输入。
+            child.sendline("printf 'new-%s\\n' responsive")
+            child.expect_screen("new-responsive", timeout=2)
+            time.sleep(delay)
     path = sessions.path / "received"
     # 切换已在放行前完成。Debug 后台逐字处理 512 KiB 输出可能需要十几秒。
     sessions.wait(lambda: path.exists() and path.stat().st_size >= len(packet), timeout=30)
     assert path.read_bytes() == packet.encode()
-    child.expect_screen("0: shell-1")
     leave(child)
+    sessions.wait(lambda: all(s["CLIENTS"] == "0" for s in sessions.sessions()))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_exit_with_pending_paste_waits_for_delivery_or_explicit_cancel(sessions, cancel):
+    with switch_with_pending_paste(sessions) as (child, packet):
+        child.send("\x1bsl")
+        child.expect_screen("Ctrl+C to discard", timeout=4)
+        if cancel:
+            child.send("\x03")
+            child.expect(pexpect.EOF, timeout=3)
+    if not cancel:
+        child.expect(pexpect.EOF)
+        path = sessions.path / "received"
+        sessions.wait(lambda: path.exists() and path.stat().st_size >= len(packet))
+        assert path.read_bytes() == packet.encode()
+    child.close()
+    assert child.exitstatus == (1 if cancel else 0)
     sessions.wait(lambda: all(s["CLIENTS"] == "0" for s in sessions.sessions()))
