@@ -140,6 +140,7 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
     };
     try app.retiring.ensureUnusedCapacity(allocator, app.panes.items.len);
     var path: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = if (records.len == 0) try invocationDirectory(app, &path) else ".";
     for (0..count) |i| {
         const record: persistence.Pane = if (records.len != 0) records[i] else .{ .number = 0 };
         const observe = store.read_only or record.read_only;
@@ -154,7 +155,7 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
         const start: Start = if (record.session_id) |id|
             .{ .managed = .{ .mode = if (observe) .read else if (force) .takeover else .restore, .target = id } }
         else if (records.len == 0 and !store.read_only) .{ .managed = .{ .mode = .new } } else .inactive;
-        const pane = try app.allocatePane(if (records.len == 0) try invocationDirectory(app, &path) else app.directory, size, start, null);
+        const pane = try app.allocatePane(cwd, size, start, null);
         panes.appendAssumeCapacity(pane);
         if (start == .inactive) pane.inactive = .ended;
         try pane.binding.set(record.session, record.session_id, record.read_only);
@@ -194,9 +195,9 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
 }
 
 fn invocationDirectory(app: *App, buffer: []u8) ![]const u8 {
-    const request = app.reload_listener.request orelse return app.directory;
+    const request = app.reload_listener.request orelse return ".";
     const peer = try @import("config.zig").peer(request.fd);
-    return sys.processDirectory(app.io, peer.pid, buffer) catch app.directory;
+    return sys.processDirectory(app.io, peer.pid, buffer) catch ".";
 }
 
 fn reusable(app: *const App, claimed: []const *Pane, id: []const u8, observe: bool, force: bool) ?*Pane {
@@ -300,7 +301,7 @@ pub fn finishManaged(app: *App, pane: *Pane, status: c_int) !bool {
 
 fn restart(app: *App, start: Start) !void {
     const old = app.focused;
-    const pane = try app.allocatePane(app.directory, .{ .cols = old.rect.width - 2, .rows = old.rect.height - 2 }, start, null);
+    const pane = try app.allocatePane(".", .{ .cols = old.rect.width - 2, .rows = old.rect.height - 2 }, start, null);
     pane.number = old.number;
     pane.rect = old.rect;
     pane.binding = old.binding;

@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import signal
 import time
 
@@ -11,12 +12,12 @@ import pytest
 from conftest import ScreenProcess
 
 
-def spawn_workspace(sessions, name="dev", *, rows=24, cols=100, takeover=False, state=None):
+def spawn_workspace(sessions, name="dev", *, rows=24, cols=100, takeover=False, state=None, cwd=None):
     sessions.environment["XDG_STATE_HOME"] = str(state or sessions.home / ".local/state")
     (sessions.home / ".hushlogin").touch()
     child = ScreenProcess(
         str(sessions.binary), ["ws", *(["takeover"] if takeover else []), name],
-        cwd=str(sessions.path), env=sessions.environment, dimensions=(rows, cols),
+        cwd=str(cwd or sessions.path), env=sessions.environment, dimensions=(rows, cols),
         encoding="utf-8", timeout=10,
     )
     child.delaybeforesend = 0
@@ -405,3 +406,74 @@ def test_viewer_can_reconnect_detached_slot_without_taking_over(sessions):
     viewer.expect_screen("still-writable")
     leave(viewer)
     leave(editor)
+
+
+def saved_pair(sessions):
+    pair = spawn_workspace(sessions, "ops")
+    pair.expect_prompt()
+    pair.send("\x1bd")
+    pair.expect_screen("1: shell-2")
+    pair.sendline("printf 'original-%s\\n' right")
+    pair.expect_screen("original-right")
+    leave(pair)
+    snapshot = saved(sessions, "ops")
+    assert len(snapshot["panes"]) == 2
+    return snapshot
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_restore_survives_missing_launch_directory(sessions, plain):
+    original = saved_pair(sessions)
+    project = sessions.path / "project"
+    project.mkdir()
+    if plain:
+        c = sessions.spawn(None, initialize=False, prefix=("env", "-C", str(project)))
+    else:
+        c = spawn_workspace(sessions, cwd=project)
+    c.expect_prompt()
+    change = "rmdir project" if plain else "mv project renamed"
+    c.sendline(f"export ORIGIN=kept; cd .. && {change} && imx ws ops")
+    c.expect_screen("original-right")
+    c.expect_screen("0: shell-1")
+    c.send("\x1b\\")
+    c.expect_screen("Detached")
+    c.send("\r")
+    c.sendline("printf 'retry-%s\\n' ok")
+    c.expect_screen("retry-ok")
+    if plain:
+        c.sendline("imx ws leave")
+        c.expect_screen("0: shell ")
+        c.sendline("printf 'plain-%s\\n' \"$ORIGIN\"")
+        c.expect_screen("plain-kept")
+    else:
+        leave(c)
+    after = saved(sessions, "ops")
+    for key in ("panes", "focus", "geometry"):
+        assert after[key] == original[key]
+
+
+def test_failed_workspace_exec_keeps_layout_and_allows_retry(sessions):
+    original = saved_pair(sessions)
+    # 临时副本只能影响此界面启动的连接进程，后台和发出命令的 CLI 仍使用原程序。
+    binary = sessions.path / "interface"
+    shutil.copy2(sessions.binary, binary)
+    c = ScreenProcess(str(binary), [], cwd=str(sessions.path), env=sessions.environment,
+                      dimensions=(24, 100), encoding="utf-8", timeout=10)
+    sessions.clients.append(c)
+    c.expect_prompt()
+    binary.chmod(0o600)
+    c.sendline("imx ws ops")
+    c.wait_screen(lambda: sum(line.count("Session unavailable") for line in c.screen.display) == 2)
+    c.send("\x1b0")
+    sessions.wait(lambda: saved(sessions, "ops")["focus"] == 0)
+    for key in ("panes", "geometry"):
+        assert saved(sessions, "ops")[key] == original[key]
+    binary.chmod(0o700)
+    c.send("\r")
+    c.sendline("printf 'left-%s\\n' back")
+    c.expect_screen("left-back")
+    c.send("\x1b1\r")
+    c.expect_screen("original-right")
+    c.sendline("imx ws leave")
+    c.expect_screen("0: shell ")
+    assert saved(sessions, "ops")["panes"] == original["panes"]

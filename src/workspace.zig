@@ -168,7 +168,9 @@ pub const Pane = struct {
         const shell = config.env("SHELL") orelse "/bin/sh";
         const executable = try allocator.dupeSentinel(u8, if (start == .shell) shell else app.executable, 0);
         defer allocator.free(executable);
-        const cwd = try allocator.dupeSentinel(u8, self.cwd, 0);
+        // 按 ID 连接已有会话时，程序的工作目录由后台保留。连接进程无需进入原启动目录。
+        const reconnect = start == .managed and start.managed.mode.byId();
+        const cwd = try allocator.dupeSentinel(u8, if (reconnect) "/" else self.cwd, 0);
         defer allocator.free(cwd);
         const name = try allocator.dupeSentinel(u8, switch (start) {
             .initial => |name| name,
@@ -372,7 +374,6 @@ pub const App = struct {
     initial_read_only: bool = false,
     reload_listener: *reload.Listener,
     configuration_packet: ?[]u8 = null,
-    directory: []const u8,
     store: ?*persistence.Store = null,
     plain: ?switching.Plain = null,
     workspace_options: settings.Workspace,
@@ -801,7 +802,7 @@ pub const App = struct {
             selected.cwd = path;
         };
         const start: Start = if (existing) |id| .{ .managed = .{ .mode = .restore, .target = id } } else self.newShell();
-        const pane = self.create(if (existing != null) self.directory else selected.cwd, .{ .cols = rect.width - 2, .rows = rect.height - 2 }, start, request) catch |err| return self.splitFailure(err);
+        const pane = self.create(selected.cwd, .{ .cols = rect.width - 2, .rows = rect.height - 2 }, start, request) catch |err| return self.splitFailure(err);
         request = null;
         pane.directory_source = selected.id;
         self.cancelResize();
@@ -1481,10 +1482,7 @@ fn runInterface(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
     const rgb = preferences.focused_border_color;
     var reload_listener = try reload.Listener.init(allocator);
     defer reload_listener.deinit(allocator);
-    const cwd = try std.process.currentPathAlloc(io, allocator);
-    defer allocator.free(cwd);
     var app: App = .{
-        .directory = cwd,
         .workspace_options = preferences.workspace,
         .allocator = allocator,
         .io = io,
@@ -1530,6 +1528,8 @@ fn runInterface(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
     if (name) |workspace_name| {
         try switching.open(&app, workspace_name, force);
     } else {
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd);
         const canvas = app.geometry.canvas();
         app.focused = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, if (session) |value| .{ .initial = value } else .shell, null);
     }
@@ -1748,7 +1748,17 @@ const PaneResult = enum { active, removed };
 fn processPane(app: *App, index: usize, events: PaneFds, now: i64) !PaneResult {
     const pane = app.panes.items[index];
     pane.pollStartup(events.get(.directory).revents, events.get(.startup).revents, now) catch |err| {
-        if (app.panes.items.len == 1 or err == error.OutOfMemory) return err;
+        if (err == error.OutOfMemory) return err;
+        // 已保存的窗格在连接进程启动失败时仍属于原布局，允许在原位置重试。
+        if (pane.binding.id != null) {
+            if (pane.starting) |startup| sys.close(startup.fd);
+            pane.starting = null;
+            if (pane.pid != 0) try pane.childExited(1);
+            pane.endOfStream();
+            try app.splitFailure(err);
+            return .active;
+        }
+        if (app.panes.items.len == 1) return err;
         try app.remove(index);
         try app.splitFailure(err);
         return .removed;
