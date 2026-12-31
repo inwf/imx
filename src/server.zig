@@ -445,6 +445,7 @@ const Server = struct {
                 try config.validateName(parsed.value.name);
                 try parsed.value.size.validate();
                 const session = client.preview orelse self.sessions.get(parsed.value.name) orelse return error.SessionNotFound;
+                if (parsed.value.expected_id) |id| if (!std.mem.eql(u8, id, &session.identity.id)) return error.SessionNotFound;
                 if (client.preview != null) {
                     if (!std.mem.eql(u8, parsed.value.name, client.preview_name.?)) return error.InvalidMessage;
                     if (!std.meta.eql(client.size, parsed.value.size)) client.preview_revision = null;

@@ -217,7 +217,7 @@ const Selector = struct {
         const payload = try std.json.Stringify.valueAlloc(self.allocator, protocol.PreviewOptions{
             .name = self.selectedName().?,
             .size = .{ .rows = self.term.rows, .cols = self.term.cols },
-        }, .{});
+        }, .{ .emit_null_optional_fields = false });
         defer self.allocator.free(payload);
         try self.request.message(self.allocator, .preview, payload);
         self.next_request = null;
