@@ -117,6 +117,7 @@ class SessionEnvironment:
         self.environment.pop("IMX_SESSION_ID", None)
         self.environment.pop("IMX_PANE", None)
         self.environment.pop("IMX_WORKSPACE", None)
+        self.environment.pop("XDG_STATE_HOME", None)
         self.environment.pop("ZMX_SESSION", None)
         self.environment.pop("ZDOTDIR", None)
         self.environment.update(

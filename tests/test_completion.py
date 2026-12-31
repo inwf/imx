@@ -5,18 +5,23 @@ import pexpect
 import pytest
 
 from completion_shell import COMPLETION_FILES, CompletionShell
+from conftest import ScreenProcess
 from test_install import downloaded, native_package
 from test_prompt import configuration
 from test_uninstall import installation
 
 
 def test_completion_queries_leave_unused_runtime_untouched(sessions):
+    sessions.environment.pop("XDG_STATE_HOME", None)
     assert sessions.run("__complete", "commands", "a").stdout == "attach\n"
     assert sessions.run("__complete", "commands", "l").stdout == "list\nls\n"
     assert sessions.run("__complete", "commands", "s").stdout == "select\n"
     assert sessions.run("__complete", "commands", "-").stdout.splitlines() == ["-h", "--help", "-v", "--version"]
     assert sessions.run("__complete", "commands", "missing").stdout == ""
     assert sessions.run("__complete", "sessions", "").stdout == ""
+    assert sessions.run("__complete", "commands", "w").stdout == "ws\n"
+    assert sessions.run("__complete", "ws", "r").stdout == "rename\nrm\n"
+    assert sessions.run("__complete", "workspaces", "").stdout == ""
     assert not sessions.runtime.exists()
     assert not (sessions.home / ".local/state/imx").exists()
     assert not configuration(sessions).parent.exists()
@@ -59,6 +64,30 @@ def test_live_session_leaves_startup_file_available_for_record_locking(sessions)
     with (sessions.runtime / "session-dev.lock").open("r+") as startup:
         fcntl.lockf(startup, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert sessions.run("__complete", "sessions", "").stdout == "dev\n"
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
+def test_native_tab_completes_workspaces_independently_of_sessions(installation, shell):
+    installation.environment["XDG_STATE_HOME"] = str(installation.path / "workspace state")
+    child = ScreenProcess(str(installation.binary), ["ws", "project"], cwd=str(installation.path),
+                          env=installation.environment, encoding="utf-8", timeout=10)
+    installation.clients.append(child)
+    child.expect_prompt()
+    child.send("\x1b\\")
+    child.expect(pexpect.EOF)
+    with CompletionShell(installation.environment, shell, installation.binary.parent.parent) as terminal:
+        assert terminal.complete("imx w\t") == "imx ws "
+        assert terminal.complete("imx ws --he\t") == "imx ws --help "
+        assert terminal.complete("imx ws tak\t") == "imx ws takeover "
+        for command in ["ws", "ws rm", "ws takeover", "ws rename"]:
+            assert terminal.complete(f"imx {command} proj\t") == f"imx {command} project "
+        assert terminal.complete("imx ws sh\t") == "imx ws sh"
+        assert terminal.complete("imx attach proj\t") == "imx attach proj"
+        installation.run("ws", "rename", "--", "project", "-dash")
+        assert terminal.complete("imx ws -- -d\t") == "imx ws -- -dash "
+        assert terminal.complete("imx ws rm -- -d\t") == "imx ws rm -- -dash "
+        configuration(installation).write_text("[completion]\nenabled = false\n")
+        assert terminal.complete("imx ws -- -d\t") == "imx ws -- -d"
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])

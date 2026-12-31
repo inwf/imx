@@ -33,7 +33,7 @@ def pane_widths(target, panes):
     return [target - 2 if n in (0, 3) else 198 - target for n in range(panes)]
 
 
-def measure(samples, history, panes, plain, reports):
+def measure(samples, history, panes, plain, reports, workspace=False, all_sessions=False):
     if history:
         subprocess.run(["git", "rev-parse", "--verify", "v0.22.0^{commit}"], cwd=ROOT,
                        check=True, stdout=subprocess.DEVNULL)
@@ -47,7 +47,12 @@ def measure(samples, history, panes, plain, reports):
         assert codex, "Install Codex CLI to run this benchmark"
         sessions.environment.pop("OPENAI_API_KEY", None)
         sessions.environment.pop("CODEX_API_KEY", None)
-        child = sessions.spawn(rows=60, cols=200)
+        if workspace:
+            from test_workspaces import spawn_workspace
+            child = spawn_workspace(sessions, rows=60, cols=200)
+            child.expect_prompt()
+        else:
+            child = sessions.spawn(rows=60, cols=200)
         child.send("\x1bd")
         child.expect_screen("1: shell")
         if panes == 4:
@@ -55,6 +60,11 @@ def measure(samples, history, panes, plain, reports):
             child.expect_screen("2: shell")
             child.send("\x1b0\x1bD")
             child.expect_screen("3: shell")
+        if all_sessions:
+            for number in range(1, panes):
+                child.send(f"\x1b{number}")
+                child.sendline(f"imx attach bench-{number}")
+                child.expect_screen(f"{number}: bench-{number}")
         if plain:
             child.send("\x1b0\x1b\\")
             child.expect_screen("0: shell")
@@ -71,6 +81,9 @@ def measure(samples, history, panes, plain, reports):
             terminals.append(os.open(tty.read_text().strip(), os.O_RDONLY | os.O_NOCTTY))
         child.wait_screen(lambda: sum(row.count("Sign in with ChatGPT") for row in child.screen.display) == panes, timeout=30)
 
+        if workspace:
+            child.wait_screen(lambda: "[dev]" in child.screen.display[-1])
+            assert len(sessions.sessions()) == panes
         fd = child.child_fd
         decoder = codecs.getincrementaldecoder("utf-8")()
         screen = child.screen
@@ -114,7 +127,10 @@ def measure(samples, history, panes, plain, reports):
                     continue
                 child.stream.feed(decoder.decode(frame))
                 frame.clear()
-                if (screen.buffer[0][target].data == "┌" and screen.buffer[59][target].data == "└"
+                # 工作区名称覆盖底部交点。四窗格用下排的上边框确认两排都已更新。
+                bottom = screen.buffer[30][target].data == "┌" if panes == 4 and (workspace or all_sessions) else (
+                    "[dev]" in screen.display[-1] if workspace else screen.buffer[59][target].data == "└")
+                if (screen.buffer[0][target].data == "┌" and bottom
                         and (2026 << 5) not in screen.mode):
                     break
             if not isolated:
@@ -133,16 +149,20 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--history-lines", type=int, default=2000)
     parser.add_argument("--panes", type=int, choices=(2, 4), default=4)
-    parser.add_argument("--plain", action="store_true", help="Detach the first pane before launching Codex")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--workspace", action="store_true", help="Run inside a named workspace")
+    mode.add_argument("--all-sessions", action="store_true", help="Attach every pane to an independent session")
+    mode.add_argument("--plain", action="store_true", help="Detach the first pane before launching Codex")
     parser.add_argument("--reports", type=int, default=1)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if args.samples < 2 or args.samples % 2 or args.history_lines < 0 or not 1 <= args.reports <= 8192:
         parser.error("samples must be even and at least 2, history-lines nonnegative and reports in 1..8192")
-    result = measure(args.samples, args.history_lines, args.panes, args.plain, args.reports)
+    result = measure(args.samples, args.history_lines, args.panes, args.plain, args.reports, args.workspace, args.all_sessions)
     result.update(binary=str(BINARY), sha256=hashlib.sha256(BINARY.read_bytes()).hexdigest(),
                   codex=subprocess.check_output(["codex", "--version"], text=True).strip(),
-                  history_lines=args.history_lines, panes=args.panes, plain=args.plain, reports=args.reports)
+                  history_lines=args.history_lines, panes=args.panes, plain=args.plain, reports=args.reports,
+                  workspace=args.workspace, all_sessions=args.all_sessions)
     args.report.write_text(json.dumps(result, indent=2) + "\n")
     for metric in ("border", "pty"):
         print(f"{metric}, {args.panes} panes, {args.history_lines} lines: median {result[metric]['median_ms']:.3f} ms, "

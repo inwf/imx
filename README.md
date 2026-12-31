@@ -175,7 +175,7 @@ Directories are queried when the session list opens or changes. Selecting a sess
 
 `imx` opens a pane titled `0: shell`. Running `imx` again inside any pane lists sessions, just like `imx ls`. The list includes named sessions only.
 
-Press **Alt+D** to split the focused pane left and right, or **Alt+Shift+D** to split it top and bottom. Alt corresponds to Option on macOS. Each new pane starts a plain shell in the focused pane's current directory. A highlighted border marks the focused pane.
+Press **Alt+D** to split the focused pane left and right, or **Alt+Shift+D** to split it top and bottom. Alt corresponds to Option on macOS. In a regular interface, each new pane starts a plain shell in the focused pane's current directory. A highlighted border marks the focused pane.
 
 Run `imx attach <name>` in a plain shell pane to connect to a session. Its name appears in the title. Detaching returns you to that shell. If you started the interface with `imx attach <name>` and the initial pane is the only pane, detaching returns you to the outer terminal.
 
@@ -215,11 +215,25 @@ Press **Alt+C** to copy the focused pane's selected text and keep it highlighted
 
 Panes can be split repeatedly. With mouse mode enabled, scrolling the mouse wheel reads a pane's history when its application is not handling mouse input. Press **Alt+W** to close the focused pane. By default, the bottom border shows the writable session's name and asks for confirmation. Press **Enter** to terminate the session and its programs and disconnect other clients. **Esc** cancels. Set `panes.confirm_session_close = false` to terminate the session immediately on **Alt+W**. To leave the session running, detach with `Alt+\` (default). Closing a read-only pane preserves its session. Closing a plain shell pane terminates its programs. At a plain shell prompt, `exit` or `Ctrl+D` on an empty command line also closes the pane. Closing the last pane exits the interface.
 
-Closing the terminal discards the layout and terminates the plain pane shells while attached sessions keep running. Layouts are held only in the current client and are not saved. Set `keybindings.split_right`, `keybindings.split_down`, and `keybindings.close_pane` to use other shortcuts.
+In a regular interface, closing the terminal discards the layout and terminates plain shells. Named sessions keep running. Set `keybindings.split_right`, `keybindings.split_down`, and `keybindings.close_pane` to use other shortcuts.
 
-### 5. Make it yours
+### 5. Keep a layout across connections
 
-Running `imx`, `imx ls`, `imx list`, `imx attach <name>`, or `imx read <name>` automatically creates `~/.config/imx/config.toml` when it is missing. The file includes session prompt, completion, `CREATED` format, and pane settings with comments in English and Simplified Chinese. If `XDG_CONFIG_HOME` is set to a nonempty value, the file is created at `$XDG_CONFIG_HOME/imx/config.toml`. Existing files keep their contents and permissions.
+Run `imx ws dev` in the outer terminal. The name `[dev]` appears in the center of the bottom border. Split with **Alt+D** or **Alt+Shift+D** as usual. Each pane starts its own session, named automatically (for example, `shell-1`). Resize panes or move them by their corners, then close the terminal. Run `imx ws dev` again to restore the layout, focus and connections to the running sessions.
+
+```bash
+imx ws            # list saved workspaces
+imx ws dev        # open or return to dev
+imx ws leave      # leave dev and keep its sessions running
+```
+
+**Alt+S** opens the workspace selector. Press **Tab** to choose an existing session for a new pane. A second client opens the same workspace read-only. To take over, select the workspace and press **t**. This disconnects the previous editor. The same session can appear in several layouts. **Alt+W** terminates a writable session everywhere after confirmation by default. Use **`Alt+\`** to detach just the current connection.
+
+Workspace files hold the layout and session references. After a host reboot, the layout remains and the old processes are gone. See [workspaces](docs/usage.md#命名工作区) for sharing, read-only access and recovery.
+
+### 6. Make it yours
+
+Running `imx`, `imx ls`, `imx list`, `imx attach <name>`, `imx read <name>`, or `imx ws <name>` automatically creates `~/.config/imx/config.toml` when it is missing. The file includes session prompt, completion, `CREATED` format, and pane settings with comments in English and Simplified Chinese. If `XDG_CONFIG_HOME` is set to a nonempty value, the file is created at `$XDG_CONFIG_HOME/imx/config.toml`. Existing files keep their contents and permissions.
 
 The generated file contains the following defaults:
 
@@ -232,6 +246,10 @@ created_format = "%m-%d %H:%M:%S"
 
 [completion]
 enabled = true
+
+[workspace]
+show_name = true
+name_color = "#969CD5"
 
 [panes]
 mouse = false
@@ -251,17 +269,19 @@ After editing pane settings or shortcuts, run this command from a session or pla
 imx reload
 ```
 
-It reloads all shortcuts and pane settings, including move preview colors and opacity, for that interface and its read-only panes. It reads the configuration path selected when the interface started and preserves sessions, history, focus, zoom, and layout proportions. Invalid or missing configuration leaves the current settings in place and reports an error. Other interfaces keep their settings. The interface and its clients must support reload. Invoking the command inside a session also requires backend support. See [reloading configuration](docs/usage.md#重新加载配置) for details.
+It reloads all shortcuts, workspace labels and pane settings, including move preview colors and opacity, for that interface and its read-only panes. It reads the configuration path selected when the interface started and preserves sessions, history, focus, zoom, and layout proportions. Invalid or missing configuration leaves the current settings in place and reports an error. Other interfaces keep their settings. The interface and its clients must support reload. Invoking the command inside a session also requires backend support. See [reloading configuration](docs/usage.md#重新加载配置) for details.
 
 - **`prompt.show_session`** shows `[dev] ` before the prompt of new Bash, Zsh, and Fish shells inside sessions, keeping the prompt's path, colors, and theme. The next `imx attach` installs the integration between `# BEGIN imx shell integration` and `# END imx shell integration` markers in your shell startup files. Set the option to `false` and attach again to remove it. The default is `true`, including when the option is omitted.
 - **`list.created_format`** formats the `CREATED` column with `strftime` fields. The default shows `10-30 14:05:09`; `%Y-%m-%d %H:%M:%S` adds the year.
-- **`completion.enabled`** switches Tab completion of commands and session names. The default is `true`.
+- **`completion.enabled`** switches Tab completion of command, session and workspace names. The default is `true`.
+- **`workspace.show_name`** displays the workspace name in the bottom border by default. **`workspace.name_color`** sets its color, initially `"#969CD5"`.
+- **`keybindings.workspace_select`**, **`workspace_previous`** and **`workspace_next`** open the selector or switch workspaces. Defaults are Alt+S, `Alt+[` and `Alt+]`.
 - **`panes.mouse`** enables imx mouse focus, separator resizing, history scrolling, pane text selection, and session selection and preview history scrolling in `imx select`. The default is `false`, including when omitted. At shell prompts, the terminal handles selection and copying while this option is off. A new `imx select` reads the current setting when opened.
 - **`panes.focused_border_color`** sets the focused pane's border and title color with a `"#RRGGBB"` string. The default is `"#969CD5"`, including when omitted. It applies to attached sessions and plain shell panes.
 - **`panes.move_source_color`**, **`panes.move_target_color`**, and **`panes.move_blocked_color`** set the colors of the original pane, the target preview, and the insufficient space warning during a corner drag. Each accepts a `"#RRGGBB"` string. Labels use black or white text for contrast.
 - **`panes.move_preview_opacity`** controls how much of the target color is blended into the existing background. It accepts an integer from `0` to `100` and defaults to `25`. At `0`, only borders and labels appear. At `100`, the highlighted background uses the solid target color.
 - **`panes.horizontal_gap` / `panes.vertical_gap`** set blank columns / rows between adjacent pane borders. Both default to `0` and accept integers from `0` to `255`.
-- **`keybindings.split_right`**, **`keybindings.split_down`** split the focused pane horizontally across the screen or vertically down it. Defaults are Alt+D and Alt+Shift+D; `alt` means Option on macOS. Each new pane starts a plain shell in the current directory. Duplicate shortcuts are rejected.
+- **`keybindings.split_right`**, **`keybindings.split_down`** split the focused pane horizontally across the screen or vertically down it. Defaults are Alt+D and Alt+Shift+D. Use Option on macOS. A new pane inherits the current directory and starts a named session in a workspace or a plain shell otherwise.
 - **`panes.confirm_session_close`** asks for confirmation before closing a pane terminates its writable session. Press **Enter** to confirm. Defaults to `true`.
 - **`keybindings.close_pane`** closes the focused pane. Read-only connections preserve their session. The default is Alt+W.
 - **`keybindings.zoom_pane`** temporarily zooms the focused pane and restores the layout when repeated. The default is Alt+Z.
@@ -278,7 +298,7 @@ Syntax errors, unknown options, and wrong value types are reported when you atta
 
 `imx` commands talk to each session's backend over its own Unix socket in a private runtime directory. Each backend owns its session's PTY and keeps a live terminal model with Ghostty's `ghostty-vt` library: screen contents, colors, and scrollback. Reattaching replays that model to your terminal, and `imx cat` formats the same state as plain text.
 
-The interactive client manages a PTY and a terminal model for each pane. libvaxis renders the panes and their borders, while Ghostty encodes keyboard and mouse input for each pane's active terminal modes. Pane layouts and ordinary pane shells live with this client; session backends retain their own lifetimes.
+The interactive client manages a PTY and a terminal model for each pane. libvaxis renders the panes and their borders, while Ghostty encodes keyboard and mouse input for each pane's active terminal modes. Ordinary pane shells live with this client. Named workspaces save the layout automatically. Each session backend runs independently.
 
 | Command                     | Purpose                                                      |
 | --------------------------- | ------------------------------------------------------------ |
@@ -286,6 +306,12 @@ The interactive client manages a PTY and a terminal model for each pane. libvaxi
 | `imx attach dev`            | Create or attach to `dev`; inside a session, switch the current terminal to `dev` |
 | `imx read dev`              | Observe existing `dev` with local history browsing; preserve program input and size |
 | `imx list`, `imx ls`        | List all sessions                                            |
+| `imx ws`                    | List saved workspaces |
+| `imx ws dev`                | Create, restore or switch to the workspace named `dev` |
+| `imx ws leave`              | Leave the current workspace while sessions keep running |
+| `imx ws takeover dev`       | Take control of `dev`. Omit the name for the current workspace |
+| `imx ws rename dev work`    | Rename an idle workspace |
+| `imx ws rm dev`             | Delete an idle workspace's layout and keep the sessions |
 | `imx select`               | Interactively choose a session with a live preview           |
 | `imx cat dev`               | Print retained history and the active screen as text         |
 | `imx detach`                | Run inside a session to detach all of its connections        |
@@ -348,9 +374,10 @@ The runtime directory is chosen in this order: `$IMX_DIR`, then `$XDG_RUNTIME_DI
 | `SHELL`           | Shell used for new sessions; `/bin/sh` when unset            |
 | `IMX_SESSION`     | Session name; prompt integration refreshes it after renaming |
 | `IMX_SESSION_ID`  | Stable internal session identifier used by commands across renames; set automatically |
-| `IMX_WORKSPACE`   | Internal interface address used to reload configuration; set automatically for plain shell panes and connection clients |
+| `IMX_WORKSPACE`   | Internal interface address for configuration reloads and workspace commands |
 | `IMX_DIR`         | Absolute runtime directory; overrides `XDG_RUNTIME_DIR`      |
 | `XDG_RUNTIME_DIR` | When `IMX_DIR` is unset, `imx/` under this directory is used |
+| `XDG_STATE_HOME`  | Stores named layouts in `imx/workspaces/`. Defaults to `~/.local/state` |
 | `XDG_CONFIG_HOME` | Holds `imx/config.toml` and the Fish configuration directory |
 | `XDG_DATA_DIRS`   | Lets Bash and Fish find completion files under a custom prefix |
 | `ZDOTDIR`         | Selects the Zsh startup files for the prompt integration     |
@@ -371,7 +398,7 @@ Installation uses the current installation prefix, detects the architecture, and
 
 When upgrading from v0.4.1, the existing shared backend continues to manage its runtime directory until all of its sessions end. Sessions created afterwards use independent backends. See [updating](docs/usage.md#更新) for this transition and [session switching](docs/usage.md#切换会话) for client and backend version requirements.
 
-`imx uninstall` terminates the current user's sessions and removes the executable, installed license and completion files, the configuration file, the recorded shell integration, and recorded runtime files. User files in working directories are preserved.
+`imx uninstall` terminates the current user's sessions and removes the executable, installed license and completion files, the configuration file, the recorded shell integration, and recorded runtime files. It removes recognized idle workspace layouts from the current state directory. User files in working directories are preserved.
 
 <details>
 <summary><strong>What update and uninstall touch</strong></summary>

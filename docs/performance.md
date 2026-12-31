@@ -35,6 +35,24 @@ for metric in paste feedback mouse_resize codex_resize; do
 done
 ```
 
+## 命名工作区的拖动延迟
+
+2026-12-31 在 x86_64 Linux 上对比 v0.24.1 的普通分屏和开发版的命名工作区。两边都连接四个独立会话，使用 200×60 终端、每窗格 2,000 行历史和 Codex CLI 0.180.0 的登录页。按住 Alt 拖动十字交点，每次移动一列。两种模式交替先后顺序运行六轮，每轮分别测量 80 次边框更新和 80 次程序 PTY 尺寸变化。下表按每组 480 次采样汇总，单位为毫秒。
+
+| 指标 | 普通分屏中位数 | 工作区中位数 | 普通分屏 P95 | 工作区 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 收到两排边框都已更新的完整画面 | 1.136 | 1.134 | 1.666 | 1.723 |
+| 四个程序的 PTY 都已更新尺寸 | 0.867 | 1.178 | 4.594 | 5.298 |
+
+边框延迟的中位数接近，程序 PTY 尺寸更新的 P95 增加了 0.704 毫秒。后者受调度影响较大，普通分屏各轮 P95 为 2.31–6.42 毫秒，工作区为 3.08–6.83 毫秒。另一次与集成测试并行的四轮测量中，每组 240 次采样，边框 P95 从 1.791 变为 1.979 毫秒，PTY 尺寸更新 P95 从 3.846 变为 3.016 毫秒。
+
+复测时用 `IMX_BINARY` 指向各自的构建产物。普通分屏使用 `--all-sessions`，命名工作区使用 `--workspace`。脚本检查上下两排的上边框，以免底部名称遮住分隔线。
+
+```bash
+uv run --frozen --project tests python tests/benchmark_codex_resize.py --all-sessions --samples 80 --report work/measurements/sessions.json
+uv run --frozen --project tests python tests/benchmark_codex_resize.py --workspace --samples 80 --report work/measurements/workspace.json
+```
+
 ## 测量环境
 
 以下结果于 2026-11-01 测得：

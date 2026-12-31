@@ -44,6 +44,11 @@ pub const MovePreview = struct {
     opacity: u8 = 25,
 };
 
+pub const Workspace = struct {
+    show_name: bool = true,
+    name_color: vt.color.RGB = .{ .r = 0x96, .g = 0x9c, .b = 0xd5 },
+};
+
 pub const Settings = struct {
     show_session: bool = true,
     completion_enabled: bool = true,
@@ -52,6 +57,7 @@ pub const Settings = struct {
     confirm_session_close: bool = true,
     focused_border_color: vt.color.RGB = .{ .r = 0x96, .g = 0x9c, .b = 0xd5 },
     move_preview: MovePreview = .{},
+    workspace: Workspace = .{},
     horizontal_gap: u16 = 0,
     vertical_gap: u16 = 0,
     created_format: ?[:0]u8 = null,
@@ -141,7 +147,7 @@ fn parseDocument(context: Context, contents: []const u8) !Settings {
         return context.reject(error.InvalidConfiguration, std.mem.sliceTo(&result.errmsg, 0));
     }
     const root = result.toptab;
-    try validateKeys(context, root, &.{ "prompt", "list", "completion", "keybindings", "panes" });
+    try validateKeys(context, root, &.{ "prompt", "list", "completion", "keybindings", "panes", "workspace" });
     var preferences: Settings = .{};
     const prompt = toml.toml_get(root, "prompt");
     if (prompt.type != toml.TOML_UNKNOWN) {
@@ -181,10 +187,27 @@ fn parseDocument(context: Context, contents: []const u8) !Settings {
         }
         inline for (actions, 0..) |action, index| {
             const value = @field(preferences.keybindings, @tagName(action));
+            // 升级前用户已把 Alt+S 等组合键分配给其他操作时，保留原绑定的优先级。
+            const inherited = action.namedOnly() and toml.toml_get(bindings, @tagName(action)).type == toml.TOML_UNKNOWN;
             inline for (actions[0..index]) |previous| {
                 const other = @field(preferences.keybindings, @tagName(previous));
-                if (value.codepoint == other.codepoint and value.mods.eql(other.mods)) return field.child(@tagName(action)).reject(error.DuplicateKeybinding, "shortcut conflicts with keybindings." ++ @tagName(previous));
+                if (value.codepoint == other.codepoint and value.mods.eql(other.mods) and (!inherited or previous.namedOnly())) return field.child(@tagName(action)).reject(error.DuplicateKeybinding, "shortcut conflicts with keybindings." ++ @tagName(previous));
             }
+        }
+    }
+    const workspace = toml.toml_get(root, "workspace");
+    if (workspace.type != toml.TOML_UNKNOWN) {
+        const field = context.child("workspace");
+        if (workspace.type != toml.TOML_TABLE) return field.reject(error.InvalidWorkspaceConfiguration, "expected a table");
+        try validateKeys(field, workspace, &.{ "show_name", "name_color" });
+        const show = toml.toml_get(workspace, "show_name");
+        if (show.type != toml.TOML_UNKNOWN) {
+            if (show.type != toml.TOML_BOOLEAN) return field.child("show_name").reject(error.WorkspaceShowNameMustBeBoolean, "expected a boolean (true or false)");
+            preferences.workspace.show_name = show.u.boolean;
+        }
+        const color = toml.toml_get(workspace, "name_color");
+        if (color.type != toml.TOML_UNKNOWN) {
+            preferences.workspace.name_color = try paneColor(field.child("name_color"), color, error.WorkspaceNameColorMustBeString, error.InvalidWorkspaceNameColor);
         }
     }
     const panes = toml.toml_get(root, "panes");
@@ -282,9 +305,20 @@ test "default configuration matches built-in settings" {
     try std.testing.expectEqual(defaults.confirm_session_close, preferences.confirm_session_close);
     try std.testing.expectEqualDeep(defaults.focused_border_color, preferences.focused_border_color);
     try std.testing.expectEqualDeep(defaults.move_preview, preferences.move_preview);
+    try std.testing.expectEqualDeep(defaults.workspace, preferences.workspace);
     try std.testing.expectEqual(defaults.horizontal_gap, preferences.horizontal_gap);
     try std.testing.expectEqual(defaults.vertical_gap, preferences.vertical_gap);
     try std.testing.expectEqualStrings(defaults.createdFormat(), preferences.createdFormat());
+}
+
+test "workspace settings preserve existing shortcuts and validate explicit conflicts" {
+    const allocator = std.testing.allocator;
+    const preferences = try parse(allocator, "[workspace]\nshow_name = false\nname_color = '#ABCdef'\n[keybindings]\nselect_all = { key = 's', alt = true }\n");
+    try std.testing.expect(!preferences.workspace.show_name);
+    try std.testing.expectEqual(vt.color.RGB{ .r = 0xab, .g = 0xcd, .b = 0xef }, preferences.workspace.name_color);
+    var named: keyboard.Input = .{ .workspace = true, .named_workspace = true, .bindings = preferences.keybindings };
+    try std.testing.expectEqual(keyboard.Action.select_all, (try named.feed("\x1bs", 0)).action.?);
+    try std.testing.expectError(error.DuplicateKeybinding, parse(allocator, "[keybindings]\nworkspace_select = { key = 'd', alt = true }\n"));
 }
 
 test "TOML prompt settings validate types and names" {

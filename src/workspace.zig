@@ -12,6 +12,10 @@ const context = @import("pane_context.zig");
 const render = @import("pane_render.zig");
 const selection = @import("pane_selection.zig");
 const reload = @import("reload.zig");
+const persistence = @import("workspace_store.zig");
+const switching = @import("workspace_switch.zig");
+const view = @import("workspace_view.zig");
+const settings = @import("settings.zig");
 const pane_session = @import("pane_session.zig");
 const DirectoryRequest = pane_session.DirectoryRequest;
 const CloseRequest = pane_session.CloseRequest;
@@ -38,7 +42,35 @@ const Direction = enum {
 const Resize = enum { grow, shrink };
 const MouseMode = @FieldType(vt.input.MouseEncodeOptions, "event");
 
-const Pane = struct {
+pub const Start = union(enum) {
+    shell,
+    initial: []const u8,
+    managed: struct { mode: protocol.WorkspaceAttach.Mode, target: []const u8 = "" },
+    inactive,
+};
+
+// 不保留解析缓冲区中的切片。分离、退出或重命名时，旧连接的状态随时会释放。
+const Binding = struct {
+    id: ?[32]u8 = null,
+    name: [64]u8 = undefined,
+    len: u8 = 0,
+    read_only: bool = false,
+
+    pub fn session(self: *const Binding) []const u8 {
+        return self.name[0..self.len];
+    }
+
+    pub fn set(self: *Binding, name: []const u8, id: ?[]const u8, read_only: bool) !void {
+        if (name.len != 0) try config.validateName(name);
+        if (id) |value| if (value.len != 32) return error.InvalidSessionIdentity;
+        self.id = if (id) |value| value[0..32].* else null;
+        @memcpy(self.name[0..name.len], name);
+        self.len = @intCast(name.len);
+        self.read_only = read_only;
+    }
+};
+
+pub const Pane = struct {
     app: *App,
     id: usize,
     number: usize,
@@ -53,6 +85,12 @@ const Pane = struct {
     address: []u8,
     cwd: []u8,
     initial: bool,
+    managed: bool = false,
+    parked: bool = false,
+    binding: Binding = .{},
+    inactive: ?view.Inactive = null,
+    written: u64 = 0,
+    drain_sent: bool = false,
     rect: Rect,
     term: vt.Terminal,
     stream: Stream,
@@ -84,7 +122,7 @@ const Pane = struct {
         self.render_pending = true;
     }
 
-    fn deinit(self: *Pane) void {
+    pub fn deinit(self: *Pane) void {
         const allocator = self.app.allocator;
         if (self.fd >= 0) sys.close(self.fd);
         if (self.pid != 0) @import("server.zig").terminateSession(self.pid) catch @panic("failed to terminate pane processes");
@@ -105,7 +143,7 @@ const Pane = struct {
         allocator.destroy(self);
     }
 
-    fn spawn(self: *Pane, session: ?[]const u8, deadline: i64) !void {
+    fn spawn(self: *Pane, start: Start, deadline: i64) !void {
         const app = self.app;
         const allocator = app.allocator;
         var environment = try app.environ.createMap(allocator);
@@ -123,14 +161,25 @@ const Pane = struct {
         var iterator = environment.iterator();
         while (iterator.next()) |entry| try envp.append(allocator, (try std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }, 0)).ptr);
         try envp.append(allocator, null);
+        self.initial = start == .initial;
+        self.managed = start == .managed;
+        self.written = 0;
         const shell = config.env("SHELL") orelse "/bin/sh";
-        const executable = try allocator.dupeSentinel(u8, if (session != null) app.executable else shell, 0);
+        const executable = try allocator.dupeSentinel(u8, if (start == .shell) shell else app.executable, 0);
         defer allocator.free(executable);
-        const cwd = try allocator.dupeSentinel(u8, self.cwd, 0);
+        // 按 ID 连接已有会话时，程序的工作目录由后台保留。连接进程无需进入原启动目录。
+        const reconnect = start == .managed and start.managed.mode.byId();
+        const cwd = try allocator.dupeSentinel(u8, if (reconnect) "/" else self.cwd, 0);
         defer allocator.free(cwd);
-        const name = try allocator.dupeSentinel(u8, session orelse "", 0);
+        const name = try allocator.dupeSentinel(u8, switch (start) {
+            .initial => |name| name,
+            .managed => |request| request.target,
+            .shell => "",
+            .inactive => unreachable,
+        }, 0);
         defer allocator.free(name);
         const attach_argv = [_:null]?[*:0]const u8{ executable, if (app.initial_read_only) "read" else "attach", "--", name };
+        const managed_argv = [_:null]?[*:0]const u8{ executable, "__workspace", if (start == .managed) @tagName(start.managed.mode) else null, if (name.len > 0) name else null };
         const shell_argv = [_:null]?[*:0]const u8{ executable, "-l" };
         var ready: [2]c_int = undefined;
         _ = try sys.check(c.pipe2(&ready, c.O_CLOEXEC | c.O_NONBLOCK), "pipe2(pane readiness)");
@@ -143,7 +192,12 @@ const Pane = struct {
             if (c.dup3(ready[1], 3, c.O_CLOEXEC) < 0) c._exit(126);
             if (std.os.linux.errno(std.os.linux.close_range(4, std.math.maxInt(c_int), .{ .UNSHARE = false, .CLOEXEC = false })) != .SUCCESS) c._exit(126);
             sys.unblockSignals() catch c._exit(126);
-            const argv: [*:null]const ?[*:0]const u8 = if (session != null) &attach_argv else &shell_argv;
+            const argv: [*:null]const ?[*:0]const u8 = switch (start) {
+                .initial => &attach_argv,
+                .shell => &shell_argv,
+                .managed => &managed_argv,
+                .inactive => unreachable,
+            };
             if (c.chdir(cwd) == 0) _ = c.execve(executable, @ptrCast(argv), @ptrCast(envp.items.ptr));
             const failure = c.__errno_location().*;
             _ = c.write(3, &failure, @sizeOf(c_int));
@@ -201,7 +255,7 @@ const Pane = struct {
                 allocator.free(self.cwd);
                 self.cwd = path;
                 transferred = true;
-                return self.spawn(null, deadline);
+                return self.spawn(self.app.newShell(), deadline);
             }
         }
         if (self.starting) |startup| {
@@ -216,6 +270,12 @@ const Pane = struct {
                 }
             }
         }
+    }
+
+    pub fn flushInput(self: *Pane) !void {
+        const before = self.input.pending().len;
+        try self.input.flush(self.fd, false);
+        self.written +%= before - self.input.pending().len;
     }
 
     fn flushOptions(self: *Pane) !void {
@@ -273,7 +333,7 @@ const Reflow = struct {
     }
 };
 
-const App = struct {
+pub const App = struct {
     const frame_ms = 16;
 
     allocator: std.mem.Allocator,
@@ -313,8 +373,57 @@ const App = struct {
     initial_read_only: bool = false,
     reload_listener: *reload.Listener,
     configuration_packet: ?[]u8 = null,
+    store: ?*persistence.Store = null,
+    plain: ?switching.Plain = null,
+    workspace_options: settings.Workspace,
+    picker: ?view.Picker = null,
+    save_at: ?i64 = null,
+    leaving: bool = false,
+    retiring: std.ArrayList(*Pane) = .empty,
 
-    fn reloadConfiguration(self: *App) !void {
+    pub fn readOnly(self: *const App) bool {
+        return if (self.store) |store| store.read_only else false;
+    }
+
+    const save_immediately = 0;
+    const debounce_save = -1;
+
+    pub fn scheduleSave(self: *App) void {
+        if (self.store != null and !self.readOnly()) self.save_at = save_immediately;
+    }
+
+    fn debounceSave(self: *App) void {
+        if (self.store != null and !self.readOnly() and self.save_at != save_immediately)
+            self.save_at = debounce_save;
+    }
+
+    fn autosave(self: *App, now: i64) !void {
+        if (self.resize_drag != null and self.resize_drag.?.capture != null) return;
+        const until = self.save_at orelse return;
+        if (until == debounce_save) {
+            self.save_at = now + 40;
+        } else if (now >= until) {
+            for (self.panes.items) |pane| {
+                if (pane.inactive == null and pane.binding.id == null) {
+                    // 首次连接的身份由后台确认。收到身份时会重新安排保存。
+                    self.save_at = null;
+                    return;
+                }
+            }
+            switching.save(self) catch |err| {
+                self.save_at = null;
+                try self.workspaceError(err);
+            };
+        }
+    }
+
+    pub fn workspaceError(self: *App, err: anyerror) !void {
+        if (err == error.OutOfMemory) return err;
+        var buffer: [160]u8 = undefined;
+        return self.message(try std.fmt.bufPrint(&buffer, "Workspace: {s}", .{@errorName(err)}));
+    }
+
+    pub fn reloadConfiguration(self: *App) !void {
         var diagnostics: std.Io.Writer.Allocating = .init(self.allocator);
         defer diagnostics.deinit();
         var preferences = @import("settings.zig").load(self.allocator, self.io, .{ .required = true, .diagnostics = &diagnostics.writer }) catch |err| {
@@ -323,7 +432,8 @@ const App = struct {
             return self.reload_listener.respond(self.allocator, diagnostics.written());
         };
         defer preferences.deinit(self.allocator);
-        for (self.panes.items) |pane| if (pane.attached) |state| {
+        const groups = [_][]const *Pane{ self.panes.items, if (self.plain) |plain| plain.panes.items else &.{} };
+        for (groups) |panes| for (panes) |pane| if (pane.attached) |state| {
             if (!state.value.reloadable) return self.reload_listener.respond(self.allocator, "imx: ReloadUnsupportedByClient\n");
         };
         const gaps = [2]u16{ preferences.horizontal_gap, preferences.vertical_gap };
@@ -344,7 +454,8 @@ const App = struct {
         const rgb = preferences.focused_border_color;
         self.focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } };
         self.move_preview = preferences.move_preview;
-        for (self.panes.items) |pane| if (pane.attached) |*state| {
+        self.workspace_options = preferences.workspace;
+        for (groups) |panes| for (panes) |pane| if (pane.attached) |*state| {
             state.value.detach = preferences.keybindings.detach;
             pane.options_pending = true;
         };
@@ -355,7 +466,7 @@ const App = struct {
     }
 
     fn visible(self: *const App, pane: *const Pane) bool {
-        return !self.zoomed or pane == self.focused;
+        return !pane.parked and (!self.zoomed or pane == self.focused);
     }
 
     fn setZoom(self: *App, enabled: bool) !void {
@@ -375,8 +486,19 @@ const App = struct {
         }
     }
 
-    fn create(self: *App, cwd: []const u8, size: sys.Size, session: ?[]const u8, request: ?DirectoryRequest) !*Pane {
+    pub fn newShell(self: *App) Start {
+        return if (self.store != null) .{ .managed = .{ .mode = .new } } else .shell;
+    }
+
+    fn create(self: *App, cwd: []const u8, size: sys.Size, start: Start, request: ?DirectoryRequest) !*Pane {
         try self.panes.ensureUnusedCapacity(self.allocator, 1);
+        const pane = try self.allocatePane(cwd, size, start, request);
+        pane.number = self.availableNumber();
+        self.panes.appendAssumeCapacity(pane);
+        return pane;
+    }
+
+    pub fn allocatePane(self: *App, cwd: []const u8, size: sys.Size, start: Start, request: ?DirectoryRequest) !*Pane {
         const pane = try self.allocator.create(Pane);
         errdefer self.allocator.destroy(pane);
         const address = try std.fmt.allocPrint(self.allocator, "imx-{d}-{d}", .{ c.getpid(), self.next_id });
@@ -385,25 +507,24 @@ const App = struct {
         errdefer self.allocator.free(path);
         const listener = try context.listen(address);
         errdefer sys.close(listener);
-        pane.* = .{ .app = self, .id = self.next_id, .number = self.availableNumber(), .listener = listener, .address = address, .cwd = path, .initial = session != null, .rect = .{ .width = size.cols, .height = size.rows }, .term = try terminal.init(self.allocator, self.io, size), .stream = undefined };
+        pane.* = .{ .app = self, .id = self.next_id, .number = 0, .listener = listener, .address = address, .cwd = path, .initial = false, .rect = .{ .width = size.cols, .height = size.rows }, .term = try terminal.init(self.allocator, self.io, size), .stream = undefined };
         pane.stream = pane.term.vtStream();
         errdefer {
             pane.stream.deinit();
             pane.term.deinit(self.allocator);
         }
         enableEffects(pane);
-        if (request == null) try pane.spawn(session, try sys.monotonicMilliseconds() + 2000);
+        if (request == null and start != .inactive) try pane.spawn(start, try sys.monotonicMilliseconds() + 2000);
         pane.directory_request = request;
-        self.panes.appendAssumeCapacity(pane);
         self.next_id += 1;
         return pane;
     }
 
-    fn focusedIndex(self: *const App) usize {
+    pub fn focusedIndex(self: *const App) usize {
         return std.mem.indexOfScalar(*Pane, self.panes.items, self.focused).?;
     }
 
-    fn arrange(self: *App) !void {
+    pub fn arrange(self: *App) !void {
         try self.applyLayout(false);
     }
 
@@ -436,7 +557,7 @@ const App = struct {
         self.next_frame = 0;
     }
 
-    fn finishReflow(self: *App) !void {
+    pub fn finishReflow(self: *App) !void {
         if (self.reflow_at == null) return;
         var batch: [Reflow.max_parallel]*Pane = undefined;
         var count: usize = 0;
@@ -485,6 +606,7 @@ const App = struct {
         if (!self.mouse_enabled) self.mouse_pane = null;
         if (self.focused.term.modes.get(.focus_event)) try self.focused.input.append(self.allocator, "\x1b[O");
         self.focused = pane;
+        self.debounceSave();
         if (pane.term.modes.get(.focus_event)) try pane.input.append(self.allocator, "\x1b[I");
         self.dirty = true;
         self.next_frame = 0;
@@ -531,6 +653,7 @@ const App = struct {
     }
 
     fn resizePane(self: *App, direction: Direction, resize: Resize) !void {
+        if (self.readOnly()) return;
         if (self.focused.close_requested) return;
         try self.setZoom(false);
         const horizontal = direction == .left or direction == .right;
@@ -539,7 +662,10 @@ const App = struct {
         self.cancelSelection();
         const axis: Axis = if (horizontal) .right else .down;
         const step: i32 = if (direction == .left or direction == .up) -1 else 1;
-        if (self.geometry.resize(self.focusedIndex(), axis, edge == .left or edge == .up, step)) try self.arrange();
+        if (self.geometry.resize(self.focusedIndex(), axis, edge == .left or edge == .up, step)) {
+            self.debounceSave();
+            try self.arrange();
+        }
     }
 
     fn remove(self: *App, index: usize) !void {
@@ -548,6 +674,7 @@ const App = struct {
         const pane = self.panes.items[index];
         self.cancelConfirmation(pane);
         self.geometry.remove(index);
+        self.scheduleSave();
         _ = self.panes.orderedRemove(index);
         if (pane == self.focused or self.panes.items.len < 2) self.zoomed = false;
         if (self.mouse_pane == pane) self.mouse_pane = null;
@@ -568,6 +695,7 @@ const App = struct {
             try self.remove(index);
             return self.panes.items.len != 0;
         }
+        if (self.store != null) return switching.finishManaged(self, pane, status);
         if (self.panes.items.len == 1) {
             if (status != 0) return error.RequestFailed;
             if (pane.initial) {
@@ -591,7 +719,7 @@ const App = struct {
         pane.control = null;
         pane.options_pending = false;
         pane.detaching = false;
-        pane.spawn(null, try sys.monotonicMilliseconds() + 2000) catch |err| {
+        pane.spawn(.shell, try sys.monotonicMilliseconds() + 2000) catch |err| {
             if (err == error.OutOfMemory) return err;
             try self.remove(index);
             try self.splitFailure(err);
@@ -628,7 +756,7 @@ const App = struct {
                         continue;
                     }
                 }
-            } else if (pane.initial and pane.exit_status == null) continue;
+            } else if ((pane.initial or pane.managed) and pane.inactive == null and pane.exit_status == null) continue;
             try self.remove(index);
             break;
         }
@@ -652,7 +780,8 @@ const App = struct {
         self.repaint = true;
     }
 
-    fn split(self: *App, axis: Axis) !void {
+    pub fn split(self: *App, axis: Axis, existing: ?*const [32]u8) !void {
+        if (self.readOnly()) return self.message("Read-only workspace. Use the workspace picker to take over.");
         const selected = self.focused;
         if (selected.directory_request != null or selected.starting != null) return self.message("This pane is still starting.");
         try self.setZoom(false);
@@ -664,14 +793,15 @@ const App = struct {
         }
         var request: ?DirectoryRequest = null;
         defer if (request) |*pending| pending.deinit(self.allocator);
-        if (selected.attached) |state| {
+        if (existing == null and selected.inactive == null) if (selected.attached) |state| {
             request = DirectoryRequest.init(self.allocator, self.io, state.value) catch |err| return self.splitFailure(err);
         } else {
             const path = selected.directory() catch |err| return self.splitFailure(err);
             self.allocator.free(selected.cwd);
             selected.cwd = path;
-        }
-        const pane = self.create(selected.cwd, .{ .cols = rect.width - 2, .rows = rect.height - 2 }, null, request) catch |err| return self.splitFailure(err);
+        };
+        const start: Start = if (existing) |id| .{ .managed = .{ .mode = .restore, .target = id } } else self.newShell();
+        const pane = self.create(selected.cwd, .{ .cols = rect.width - 2, .rows = rect.height - 2 }, start, request) catch |err| return self.splitFailure(err);
         request = null;
         pane.directory_source = selected.id;
         self.cancelResize();
@@ -715,6 +845,10 @@ const App = struct {
             try self.output.append(self.allocator, try std.fmt.bufPrint(&buffer, "\x1b[={d}u", .{flags}));
             self.keyboard_flags = flags;
         }
+        if (self.picker) |*picker| {
+            try picker.draw(&self.vx.screen, self.focused_border_color);
+            return self.writeFrame();
+        }
         if (self.repaint) {
             self.vx.screen.clear();
         } else {
@@ -727,19 +861,30 @@ const App = struct {
         for (self.panes.items, 0..) |pane, index| {
             if (!self.visible(pane)) continue;
             var title_buffer: [128]u8 = undefined;
-            const title = try std.fmt.bufPrint(&title_buffer, " {d}: {s}{s} ", .{ pane.number, if (pane.directory_request != null or pane.starting != null) "starting" else if (pane.attached) |state| state.value.session else "shell", if (self.zoomed) " [zoom]" else "" });
+            const name = if (pane.inactive != null) pane.binding.session() else if (pane.attached) |state| state.value.session else if (pane.directory_request != null or pane.starting != null or pane.managed) "starting" else "shell";
+            const title = try std.fmt.bufPrint(&title_buffer, " {d}: {s}{s}{s} ", .{ pane.number, name, if (self.zoomed) " [zoom]" else "", if (pane.managed and pane.attached != null and pane.attached.?.value.read_only) " [read]" else "" });
             if (pane.hold_until == null and pane.render_pending) {
                 try pane.state.update(self.allocator, &pane.term);
                 pane.render_pending = false;
             }
             pane.render_cache.setTint(self.previewTint(preview, index));
             try render.draw(self.allocator, &pane.render_cache, &self.vx.screen, &pane.term, &pane.state, pane.rect, self.offset, pane == self.focused, self.zoomed, self.focused_border_color, title, self.repaint);
+            if (pane.inactive) |reason| view.placeholder(&self.vx.screen, pane.rect, self.offset, reason, pane == self.focused, self.readOnly());
+        }
+        if (self.store) |store| {
+            const canvas = if (self.zoomed) self.focused.rect else self.geometry.canvas();
+            if (self.size.rows + self.offset[1] == canvas.height)
+                view.label(&self.vx.screen, store.name, self.workspace_options);
         }
         if (self.confirmation) |confirmation| {
             try self.drawConfirmation(confirmation.pane);
         } else if (moving) |source| {
             try self.drawMove(source, preview);
         } else if (self.status) |text| for (text[0..@min(text.len, self.size.cols)], 0..) |_, col| self.vx.screen.writeCell(@intCast(col), self.size.rows - 1, .{ .char = .{ .grapheme = text[col..][0..1] }, .style = .{ .fg = .{ .index = 0 }, .bg = .{ .index = 3 } } });
+        try self.writeFrame();
+    }
+
+    fn writeFrame(self: *App) !void {
         self.frame_writer.clearRetainingCapacity();
         try self.vx.render(&self.frame_writer.writer);
         try self.output.append(self.allocator, self.frame_writer.written());
@@ -815,14 +960,26 @@ const App = struct {
         for (0..self.size.cols) |col| self.vx.screen.writeCell(@intCast(col), row, .{ .char = .{ .grapheme = if (col < text.len) text[col..][0..1] else " " }, .style = style });
     }
 
+    pub fn showDrainPrompt(self: *App) !void {
+        try display.writeControl(unfinishedCharacter(self.output.pending()));
+        self.output.clear();
+        // 等待退出时直接读取 Ctrl+C 字节，先关闭 Kitty 键盘协议和 xterm modifyOtherKeys。
+        try display.writeControl("\x18\x1b\\\x1b[?2026l" ++ display.reset_keyboard ++ "\x1b[>4;0m\x1b[0m\r\nSending pending input. Ctrl+C to discard and exit.");
+    }
+
     fn finishDisplay(self: *App) !void {
-        defer display.restore() catch {};
+        defer {
+            // 关闭最后一个窗格或最终重绘超时，也可能停在一个多字节字符中间。
+            display.writeControl(unfinishedCharacter(self.output.pending())) catch {};
+            display.restore() catch {};
+        }
         if (self.panes.items.len == 0) return;
         self.cancelResize();
         self.cancelConfirmation(self.focused);
-        self.output.clear();
         self.frame_writer.clearRetainingCapacity();
+        try self.frame_writer.writer.writeAll(unfinishedCharacter(self.output.pending()));
         try display.finish(&self.frame_writer.writer, self.size);
+        self.output.clear();
         try self.output.append(self.allocator, self.frame_writer.written());
         self.vx.queueRefresh();
         self.repaint = true;
@@ -886,6 +1043,29 @@ const App = struct {
         };
         try self.flushResize();
         try self.finishReflow();
+        if (self.leaving) return;
+        if (self.picker != null) {
+            if (result.event) |event| switching.pick(self, event) catch |err| try self.workspaceError(err);
+            return;
+        }
+        if (self.confirmation == null) {
+            if (result.action) |action| switch (action) {
+                .workspace_select => return switching.showPicker(self, .workspaces) catch |err| self.workspaceError(err),
+                .workspace_previous, .workspace_next => return switching.cycle(self, action == .workspace_next) catch |err| self.workspaceError(err),
+                else => {},
+            };
+            if (self.focused.inactive != null and result.action == null) {
+                const event = result.event orelse return;
+                if (event == .key_press) {
+                    if (self.keys.bindings.detach.matches(event.key_press, result.bytes) and self.panes.items.len == 1) {
+                        self.leaving = true;
+                        return;
+                    }
+                    return switching.inactiveInput(self, event.key_press) catch |err| self.workspaceError(err);
+                }
+                if (event != .mouse) return;
+            }
+        }
         const pane = self.focused;
         const queued = pane.input.pending().len;
         defer if (pane.input.pending().len > queued) {
@@ -933,8 +1113,8 @@ const App = struct {
             }
             if (pane.close_requested) return;
             switch (action) {
-                .split_right => try self.split(.right),
-                .split_down => try self.split(.down),
+                .split_right => try self.split(.right, null),
+                .split_down => try self.split(.down, null),
                 .close_pane => {
                     pane.close_requested = true;
                 },
@@ -1017,14 +1197,17 @@ const App = struct {
         try pane.input.append(self.allocator, result.bytes);
     }
 
-    fn cancelResize(self: *App) void {
+    pub fn cancelResize(self: *App) void {
         self.separator_click = null;
         if (self.resize_drag) |*drag| {
             const capture = drag.capture orelse return;
             if (capture.kind == .corner) {
                 self.dirty = true;
                 self.next_frame = 0;
-            } else self.geometry.rememberChanges();
+            } else {
+                self.geometry.rememberChanges();
+                self.scheduleSave();
+            }
             drag.capture = null;
             drag.pending = null;
             self.updateOffset();
@@ -1067,13 +1250,14 @@ const App = struct {
                 self.separator_click = null;
             } else self.geometry.dragTo(capture, .{ x, y });
             self.geometry.rememberChanges();
+            self.scheduleSave();
         }
         self.resize_drag = null;
         try self.arrange();
         return true;
     }
 
-    fn cancelSelection(self: *App) void {
+    pub fn cancelSelection(self: *App) void {
         if (self.selection_drag) |*drag| {
             if (drag.pane) |pane| pane.selection.cancel(&pane.term);
             drag.pane = null;
@@ -1102,7 +1286,7 @@ const App = struct {
             self.resize_drag = null;
             self.cancelSelection();
             self.selection_drag = null;
-            if (!self.zoomed) if (self.geometry.beginDrag(.{ x, y }, mouse.mods.alt)) |capture| {
+            if (!self.zoomed and !self.readOnly()) if (self.geometry.beginDrag(.{ x, y }, mouse.mods.alt)) |capture| {
                 // 鼠标按下和松开使用同一视口，结束拖动后再滚动到新焦点。
                 if (capture.kind == .separator) {
                     const now = try sys.monotonicMilliseconds();
@@ -1147,6 +1331,7 @@ const App = struct {
             } else if (!pane.rect.contains(x, y)) continue;
             if (mouse.type == .press and (mouse.button == .left or mouse.button == .middle or mouse.button == .right)) self.mouse_pane = pane;
             if (mouse.type == .press and mouse.button == .left) try self.focus(pane);
+            if (pane.inactive != null) return;
             if (mouse.type == .press and mouse.button == .left and (pane.term.flags.mouse_event == .none or mouse.mods.shift)) {
                 self.mouse_pane = null;
                 const px = x - pane.rect.x - 1;
@@ -1196,6 +1381,23 @@ const App = struct {
         try pane.input.append(self.allocator, writer.written());
     }
 };
+
+// PTY 的短写可能切断边框或内容中的 UTF-8 字符。丢弃旧帧前只需补齐开头的续字节。
+fn unfinishedCharacter(pending: []const u8) []const u8 {
+    var n: usize = 0;
+    while (n < @min(pending.len, 3) and pending[n] & 0xc0 == 0x80) n += 1;
+    return pending[0..n];
+}
+
+test "discarding a partially written terminal frame never truncates a character" {
+    const frame = "aé│文🦎\x1b[0m";
+    for (0..frame.len + 1) |written| {
+        const rest = unfinishedCharacter(frame[written..]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(frame[0 .. written + rest.len]));
+        try std.testing.expect(rest.len <= 3);
+        if (std.unicode.utf8ValidateSlice(frame[0..written])) try std.testing.expectEqual(0, rest.len);
+    }
+}
 
 fn enableEffects(pane: *Pane) void {
     pane.stream.handler.effects.write_pty = &writePty;
@@ -1270,6 +1472,14 @@ fn deviceAttributes(_: *Handler) vt.device_attributes.Attributes {
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, session: ?[]const u8, preferences: @import("settings.zig").Settings, read_only: bool) !void {
+    return runInterface(allocator, io, environ, session, preferences, read_only, null, false);
+}
+
+pub fn runNamed(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, name: []const u8, preferences: settings.Settings, force: bool) !void {
+    return runInterface(allocator, io, environ, null, preferences, false, name, force);
+}
+
+fn runInterface(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, session: ?[]const u8, preferences: settings.Settings, read_only: bool, name: ?[]const u8, force: bool) !void {
     _ = try sys.check(c.prctl(c.PR_SET_CHILD_SUBREAPER, @as(c_ulong, 1), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0)), "prctl(pane children)");
     var environment = try environ.createMap(allocator);
     defer environment.deinit();
@@ -1279,6 +1489,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     var reload_listener = try reload.Listener.init(allocator);
     defer reload_listener.deinit(allocator);
     var app: App = .{
+        .workspace_options = preferences.workspace,
         .allocator = allocator,
         .io = io,
         .environ = environ,
@@ -1303,6 +1514,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         if (app.confirmation) |*confirmation| confirmation.request.deinit(allocator);
         if (app.status) |text| allocator.free(text);
         if (app.configuration_packet) |packet| allocator.free(packet);
+        if (app.plain) |*plain| plain.deinit(allocator);
+        if (app.picker) |*picker| picker.deinit();
+        if (app.store) |store| store.deinit();
+        for (app.retiring.items) |pane| pane.deinit();
+        app.retiring.deinit(allocator);
         for (app.panes.items) |pane| pane.deinit();
         app.panes.deinit(allocator);
     }
@@ -1313,13 +1529,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     const signals = try sys.signalFd(&.{ c.SIGWINCH, c.SIGCHLD, c.SIGHUP, c.SIGTERM, c.SIGINT });
     defer sys.close(signals);
     defer sys.unblockSignals() catch @panic("failed to restore workspace signals");
-    const cwd = try std.process.currentPathAlloc(io, allocator);
-    defer allocator.free(cwd);
     app.geometry = try layout.Layout.init(allocator, app.size, .{ preferences.horizontal_gap, preferences.vertical_gap });
     defer app.geometry.deinit(allocator);
-    const canvas = app.geometry.canvas();
-    const initial = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, session, null);
-    app.focused = initial;
+    if (name) |workspace_name| {
+        try switching.open(&app, workspace_name, force);
+    } else {
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd);
+        const canvas = app.geometry.canvas();
+        app.focused = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, if (session) |value| .{ .initial = value } else .shell, null);
+    }
     const raw = try sys.RawTerminal.enter(app.termios);
     defer raw.restore();
     defer app.finishDisplay() catch {};
@@ -1328,10 +1547,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     try app.vx.resize(allocator, &app.frame_writer.writer, .{ .cols = app.size.cols, .rows = app.size.rows, .x_pixel = 0, .y_pixel = 0 });
     try app.output.append(allocator, app.frame_writer.written());
     try app.arrange();
-    try loop(&app, signals);
+    const reason = loop(&app, signals) catch |err| {
+        switching.shutdown(&app, signals, .interrupted) catch {};
+        return err;
+    };
+    try switching.shutdown(&app, signals, reason);
 }
 
-const WorkspaceFds = std.enums.EnumArray(enum { signals, input, output, listener, reload }, c.struct_pollfd);
+const WorkspaceFds = std.enums.EnumArray(enum { signals, input, output, listener, reload, store_error }, c.struct_pollfd);
 const PaneFds = std.enums.EnumArray(enum { pty, listener, control, closing, directory, startup }, c.struct_pollfd);
 const input_high_water = protocol.max_queue - 32768;
 
@@ -1339,6 +1562,7 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
     const listener = app.reload_listener;
     const shared = WorkspaceFds.init(.{
         .signals = sys.pollFd(signals, true, false),
+        .store_error = if (app.store) |store| sys.pollFd(store.error_fd, true, false) else sys.inactive,
         .input = sys.pollFd(0, app.focused.input.pending().len < input_high_water, false),
         .output = sys.pollFd(1, false, app.output.pending().len > 0),
         .listener = sys.pollFd(listener.fd, listener.request == null, false),
@@ -1346,6 +1570,23 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
     });
     fds[0..WorkspaceFds.len].* = shared.values;
     var deadline: sys.Deadline = .{};
+    if (app.plain) |plain| {
+        for (plain.panes.items, app.panes.items.len..) |pane, i| {
+            const events = PaneFds.init(.{
+                .pty = if (pane.pty_eof) sys.inactive else sys.pollFd(pane.fd, true, pane.input.pending().len != 0),
+                .listener = sys.pollFd(pane.listener, true, false),
+                .control = sys.pollFd(pane.control orelse -1, true, pane.options_pending),
+                .closing = sys.inactive,
+                .directory = sys.inactive,
+                .startup = sys.inactive,
+            });
+            paneFds(fds, i).* = events.values;
+        }
+    }
+    const end = fds.len - if (app.picker) |*picker| picker.pollCount() else 0;
+    if (app.picker) |*picker| picker.preparePoll(fds[end..], &deadline);
+    switching.prepareRetiring(app, fds[end - app.retiring.items.len * 2 .. end]);
+    if (app.resize_drag == null or app.resize_drag.?.capture == null) deadline.include(app.save_at);
     deadline.include(app.keys.deadline);
     deadline.include(app.reflow_at);
     if (listener.request) |request| deadline.include(request.deadline);
@@ -1353,7 +1594,7 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
     if (app.selection_drag) |drag| if (drag.pane) |pane| deadline.include(pane.selection.deadline);
     const reading = app.output.pending().len < input_high_water;
     for (app.panes.items, 0..) |pane, index| {
-        const writing = pane.starting == null and !pane.options_pending and pane.input.pending().len > 0;
+        const writing = pane.input.pending().len != 0 and pane.starting == null and !pane.options_pending and (!pane.managed or pane.attached != null);
         // 尺寸已通知 PTY。长历史重排前让输出短暂停留在内核，避免每个 SIGWINCH 都打断拖动。
         const defer_read = pane.needsHistoryReflow();
         const group = PaneFds.init(.{
@@ -1400,10 +1641,17 @@ fn processSignals(app: *App, signals: c_int) !bool {
                     else => return sys.failure("waitpid(workspace children)"),
                 };
                 if (pid == 0) break;
+                for (app.retiring.items) |pane| {
+                    if (pane.pid == pid) pane.pid = 0;
+                }
                 for (app.panes.items) |pane| {
                     if (pane.pid != pid) continue;
                     try pane.childExited(status);
                     break;
+                } else if (app.plain) |plain| {
+                    for (plain.panes.items) |pane| {
+                        if (pane.pid == pid) try pane.childExited(status);
+                    }
                 }
             }
         } else return false;
@@ -1454,9 +1702,17 @@ fn processControl(pane: *Pane, events: PaneFds) !void {
                 sys.close(pane.control.?);
                 pane.control = null;
                 pane.options_pending = false;
-                pane.detaching = false;
+                if (!pane.managed) pane.detaching = false;
             } else {
                 pane.attached = try std.json.parseFromSlice(context.State, allocator, buffer[0..n], .{ .allocate = .alloc_always });
+                if (pane.managed) {
+                    const state = pane.attached.?.value;
+                    const id = state.session_id orelse return error.InvalidSessionIdentity;
+                    const changed = pane.binding.id == null or !std.mem.eql(u8, &pane.binding.id.?, id) or
+                        !std.mem.eql(u8, pane.binding.session(), state.session) or pane.binding.read_only != state.requested_read_only;
+                    try pane.binding.set(state.session, id, state.requested_read_only);
+                    if (changed) app.scheduleSave();
+                }
                 if (app.configuration_packet != null and pane.attached.?.value.reloadable) {
                     pane.attached.?.value.detach = app.keys.bindings.detach;
                     pane.options_pending = true;
@@ -1470,7 +1726,7 @@ fn processControl(pane: *Pane, events: PaneFds) !void {
 
 fn processPty(pane: *Pane, events: c_short) !void {
     const app = pane.app;
-    if (!pane.options_pending and events & c.POLLOUT != 0 and events & (c.POLLHUP | c.POLLERR) == 0) try pane.input.flush(pane.fd, false);
+    if (!pane.options_pending and events & c.POLLOUT != 0 and events & (c.POLLHUP | c.POLLERR) == 0) try pane.flushInput();
     if (events & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) {
         var buffer: [16384]u8 = undefined;
         if (try sys.readPty(pane.fd, &buffer)) |n| {
@@ -1484,7 +1740,7 @@ fn processPty(pane: *Pane, events: c_short) !void {
             if (pane.response_error) |err| return err;
             pane.render_pending = true;
             if (pane.stream.handler.semantic_failure) return error.TerminalStateFailure;
-            if (app.visible(pane)) app.dirty = true;
+            if (app.picker == null and app.visible(pane)) app.dirty = true;
             if (pane.awaiting_input_output and pane.hold_until == null) {
                 if (pane == app.focused) app.next_frame = 0;
                 pane.awaiting_input_output = false;
@@ -1498,7 +1754,17 @@ const PaneResult = enum { active, removed };
 fn processPane(app: *App, index: usize, events: PaneFds, now: i64) !PaneResult {
     const pane = app.panes.items[index];
     pane.pollStartup(events.get(.directory).revents, events.get(.startup).revents, now) catch |err| {
-        if (app.panes.items.len == 1 or err == error.OutOfMemory) return err;
+        if (err == error.OutOfMemory) return err;
+        // 已保存的窗格在连接进程启动失败时仍属于原布局，允许在原位置重试。
+        if (pane.binding.id != null) {
+            if (pane.starting) |startup| sys.close(startup.fd);
+            pane.starting = null;
+            if (pane.pid != 0) try pane.childExited(1);
+            pane.endOfStream();
+            try app.splitFailure(err);
+            return .active;
+        }
+        if (app.panes.items.len == 1) return err;
         try app.remove(index);
         try app.splitFailure(err);
         return .removed;
@@ -1524,22 +1790,31 @@ fn processPane(app: *App, index: usize, events: PaneFds, now: i64) !PaneResult {
     return .active;
 }
 
-fn loop(app: *App, signals: c_int) !void {
+fn loop(app: *App, signals: c_int) !switching.Exit {
     const allocator = app.allocator;
     const listener = app.reload_listener;
     var fds: std.ArrayList(c.struct_pollfd) = .empty;
     defer fds.deinit(allocator);
-    event_loop: while (app.panes.items.len > 0) {
+    event_loop: while (true) {
         const before = try sys.monotonicMilliseconds();
         _ = try listener.poll(allocator, 0, 0, before);
+        if ((app.leaving and listener.request == null) or app.panes.items.len == 0) {
+            if (app.plain == null) return .normal;
+            try switching.restorePlain(app);
+            continue;
+        }
+        try app.autosave(before);
         for (app.panes.items, 0..) |pane, index| {
             if (pane.pty_eof and pane.exit_status != null and pane.closing == null) {
-                if (!try app.finishPane(index)) return;
+                if (!try app.finishPane(index)) {
+                    if (app.plain == null) return .normal;
+                    try switching.restorePlain(app);
+                }
                 continue :event_loop;
             }
         }
         try app.closeRequested();
-        if (app.panes.items.len == 0) break;
+        if (app.panes.items.len == 0) continue;
         const reflow_due = if (app.reflow_at) |until| before >= until else false;
         if (reflow_due) {
             // 先读入重排期间积压的程序输出，避免用旧内容占用下一帧。
@@ -1548,19 +1823,38 @@ fn loop(app: *App, signals: c_int) !void {
             try app.draw();
             try app.output.flush(1, false);
         }
-        try fds.resize(allocator, WorkspaceFds.len + app.panes.items.len * PaneFds.len);
+        const total = app.panes.items.len + if (app.plain) |plain| plain.panes.items.len else 0;
+        const retiring_offset = WorkspaceFds.len + total * PaneFds.len;
+        const preview_offset = retiring_offset + app.retiring.items.len * 2;
+        const previews = if (app.picker) |*picker| picker.pollCount() else 0;
+        try fds.resize(allocator, preview_offset + previews);
         const deadline = preparePoll(app, signals, fds.items);
         _ = try deadline.poll(fds.items, "poll(workspace)");
         const now = try sys.monotonicMilliseconds();
         const events: WorkspaceFds = .{ .values = fds.items[0..WorkspaceFds.len].* };
+        if (app.picker) |*picker| {
+            if (picker.processPoll(fds.items[preview_offset..], now)) app.dirty = true;
+        }
         try updateTimers(app, now);
-        if (events.get(.signals).revents & c.POLLIN != 0 and !try processSignals(app, signals)) return;
-        if (events.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return;
+        if (events.get(.signals).revents & c.POLLIN != 0 and !try processSignals(app, signals)) return .interrupted;
+        if (events.get(.output).revents & (c.POLLHUP | c.POLLERR) != 0) return .interrupted;
         if (events.get(.output).revents & c.POLLOUT != 0) try app.output.flush(1, false);
-        if (try listener.poll(allocator, events.get(.listener).revents, events.get(.reload).revents, now)) try app.reloadConfiguration();
+        if (events.get(.store_error).revents & c.POLLIN != 0) app.store.?.check() catch |err| try app.workspaceError(err);
+        switching.processRetiring(app, fds.items[retiring_offset..preview_offset]);
+        if (try listener.poll(allocator, events.get(.listener).revents, events.get(.reload).revents, now)) {
+            try switching.handleRequest(app);
+            continue;
+        }
         for (0..app.panes.items.len) |index| {
             const group: PaneFds = .{ .values = paneFds(fds.items, index).* };
             if (try processPane(app, index, group, now) == .removed) continue :event_loop;
+        }
+        if (app.plain) |plain| {
+            for (plain.panes.items, app.panes.items.len..) |pane, index| {
+                const group: PaneFds = .{ .values = paneFds(fds.items, index).* };
+                try processControl(pane, group);
+                try processPty(pane, group.get(.pty).revents);
+            }
         }
         // 快捷键可能创建窗格。处理完这一轮所有描述符后再允许布局变化。
         const input = events.get(.input);
@@ -1569,7 +1863,7 @@ fn loop(app: *App, signals: c_int) !void {
         };
         // 重排历史期间可能已有新的鼠标坐标到达，绘制前再检查一次非阻塞输入。
         if (input.revents & (c.POLLIN | c.POLLHUP) != 0 or (app.resize_drag != null and input.events & c.POLLIN != 0)) {
-            if (!try app.readInput(try sys.monotonicMilliseconds())) return;
+            if (!try app.readInput(try sys.monotonicMilliseconds())) return .interrupted;
         }
     }
 }

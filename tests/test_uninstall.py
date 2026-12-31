@@ -334,3 +334,19 @@ def test_uninstall_reports_edited_shell_integration(installation):
     child.expect(pexpect.EOF)
     assert path.read_text() == original
     assert_removed(installation)
+
+
+def test_uninstall_cleans_idle_workspace_preserving_other_files(installation):
+    from test_workspaces import leave, spawn_workspace
+
+    child = spawn_workspace(installation)
+    child.expect_prompt()
+    leave(child)
+    directory = state_directory(installation) / "workspaces"
+    assert (directory / "dev.json").exists()
+    notes = directory / "notes.json"
+    notes.write_text('{"text": "user data"}')
+    notes.chmod(0o600)
+    installation.run("uninstall")
+    assert list(directory.iterdir()) == [notes]
+    assert notes.read_text() == '{"text": "user data"}'

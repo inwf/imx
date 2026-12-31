@@ -9,6 +9,7 @@ const max_in_line = @max(Size.max_cols / minimum[0], Size.max_rows / minimum[1])
 const axes = [2]usize{ 0, 1 };
 const Extent = [2]u16;
 const maximum = Extent{ Size.max_cols, Size.max_rows };
+pub const max_panes = @as(usize, Size.max_cols) * Size.max_rows / (minimum[0] * minimum[1]);
 
 // 右侧和下侧的间距计入区间，因而相邻窗格共享同一个坐标。绘制时扣除间距。
 const Span = struct {
@@ -310,6 +311,56 @@ const Scale = struct {
                 .end = offset + self.cuts.items[edge.tile.end_cut].mapped,
             };
         }
+    }
+};
+
+// 工作区只保存用户调整过的参考矩形。当前窗口投影可能经过裁切或取整，不能用作下次缩放的基准。
+pub const Reference = struct {
+    extent: Extent,
+    gap: Extent,
+    boxes: []const [4]u16, // left, top, right, bottom（右下边均不包含）
+
+    pub fn capture(allocator: std.mem.Allocator, layout: *const Layout) !Reference {
+        const boxes = try allocator.alloc([4]u16, layout.tiles.items.len);
+        for (layout.tiles.items, boxes) |tile, *dest| {
+            const b = tile.reference;
+            dest.* = .{ b[0].start, b[1].start, b[0].end, b[1].end };
+        }
+        return .{ .extent = layout.reference_extent, .gap = layout.reference_gap, .boxes = boxes };
+    }
+
+    pub fn validate(self: Reference) !void {
+        for (axes) |axis| {
+            const gap = self.gap[axis];
+            if (gap > 255 or self.extent[axis] < minimum[axis] + gap or self.extent[axis] > maximum[axis] + gap) return error.InvalidWorkspaceGeometry;
+        }
+        if (self.boxes.len == 0 or self.boxes.len > max_panes) return error.InvalidWorkspaceGeometry;
+        var area: u32 = 0;
+        for (self.boxes, 0..) |box, index| {
+            for (axes) |axis| {
+                const end = box[axis + 2];
+                if (end > self.extent[axis] or end -| box[axis] < minimum[axis] + self.gap[axis]) return error.InvalidWorkspaceGeometry;
+            }
+            for (self.boxes[0..index]) |other| {
+                if (box[0] < other[2] and box[2] > other[0] and box[1] < other[3] and box[3] > other[1]) return error.InvalidWorkspaceGeometry;
+            }
+            area += @as(u32, box[2] - box[0]) * (box[3] - box[1]);
+        }
+        if (area != @as(u32, self.extent[0]) * self.extent[1]) return error.InvalidWorkspaceGeometry;
+    }
+
+    pub fn restore(self: Reference, allocator: std.mem.Allocator, size: Size, gap: Extent) !Layout {
+        try self.validate();
+        var layout: Layout = .{ .extent = self.extent, .gap = self.gap, .reference_extent = self.extent, .reference_gap = self.gap };
+        errdefer layout.deinit(allocator);
+        try layout.scale.reserve(allocator, self.boxes.len);
+        try layout.tiles.ensureTotalCapacity(allocator, self.boxes.len);
+        for (self.boxes) |box| {
+            const reference: Box = .{ .{ .start = box[0], .end = box[2] }, .{ .start = box[1], .end = box[3] } };
+            layout.tiles.appendAssumeCapacity(.{ .box = reference, .reference = reference });
+        }
+        try layout.fit(size, gap);
+        return layout;
     }
 };
 
@@ -827,6 +878,45 @@ fn expectTiling(layout: *const Layout) !void {
         area += @as(u32, tile.box[0].length()) * tile.box[1].length();
     }
     try std.testing.expectEqual(@as(u32, layout.extent[0]) * layout.extent[1], area);
+}
+
+test "restoring a workspace uses reference edges across viewport changes" {
+    const allocator = std.testing.allocator;
+    const size = Size{ .cols = 167, .rows = 41 };
+    const gap = Extent{ 2, 1 };
+    var original = try Layout.init(allocator, size, gap);
+    defer original.deinit(allocator);
+    try original.split(allocator, 0, .down);
+    try original.split(allocator, 0, .right);
+    try original.split(allocator, 1, .right);
+    try std.testing.expect(original.resize(0, .right, false, 7));
+    try std.testing.expect(original.resize(1, .right, false, -13));
+    const small = Size{ .cols = 23, .rows = 10 };
+    try original.fit(small, gap);
+    const reference = try Reference.capture(allocator, &original);
+    defer allocator.free(reference.boxes);
+    var restored = try reference.restore(allocator, .{ .cols = 83, .rows = 22 }, .{ 0, 0 });
+    defer restored.deinit(allocator);
+    try original.fit(size, gap);
+    for (0..1000) |_| {
+        try restored.fit(small, .{ 0, 0 });
+        try restored.fit(size, gap);
+    }
+    try expectTiling(&restored);
+    for (0..4) |i| try std.testing.expectEqual(original.rect(i), restored.rect(i));
+}
+
+test "workspace reference rejects malformed, overlapping and incomplete tilings" {
+    var boxes = [_][4]u16{ .{ 0, 0, 20, 10 }, .{ 20, 0, 40, 10 } };
+    var ref = Reference{ .boxes = &boxes, .gap = .{ 1, 1 }, .extent = .{ 40, 10 } };
+    try ref.validate();
+    for ([_]u16{ 0, 18, 21, 40, 65535 }) |left| {
+        boxes[1][0] = left;
+        try std.testing.expectError(error.InvalidWorkspaceGeometry, ref.validate());
+    }
+    boxes[1][0] = 20;
+    ref.gap[0] = 65535;
+    try std.testing.expectError(error.InvalidWorkspaceGeometry, ref.validate());
 }
 
 test "move preview partitions odd pane interiors without gaps or borders" {

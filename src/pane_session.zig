@@ -54,7 +54,11 @@ pub const CloseRequest = struct {
         };
         var request: CloseRequest = .{ .fd = fd };
         errdefer request.deinit(allocator);
-        try request.input.message(allocator, .kill, state.session);
+        if (state.session_id) |id| {
+            const payload = try std.json.Stringify.valueAlloc(allocator, protocol.SessionTarget{ .name = state.session, .expected_id = id }, .{});
+            defer allocator.free(payload);
+            try request.input.message(allocator, .kill_current, payload);
+        } else try request.input.message(allocator, .kill, state.session);
         return request;
     }
 

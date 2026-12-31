@@ -12,15 +12,27 @@ __imx_complete() {
                         *) kind=sessions ;;
                     esac
                     ;;
+                ws)
+                    case $current in
+                        -*) kind=options-ws ;;
+                        *) kind=ws ;;
+                    esac
+                    ;;
                 help) kind=help ;;
                 list|ls|select|detach|reload|update|uninstall) kind=options-${COMP_WORDS[1]} ;;
                 *) return 0 ;;
             esac
             ;;
         3)
-            [[ ${COMP_WORDS[2]} == -- ]] || return 0
-            case ${COMP_WORDS[1]} in
-                attach|read|cat|kill|rename) kind=sessions ;;
+            case ${COMP_WORDS[1]}:${COMP_WORDS[2]} in
+                attach:--|read:--|cat:--|kill:--|rename:--) kind=sessions ;;
+                ws:--|ws:rename|ws:rm|ws:takeover) kind=workspaces ;;
+                *) return 0 ;;
+            esac
+            ;;
+        4)
+            case ${COMP_WORDS[1]}:${COMP_WORDS[2]}:${COMP_WORDS[3]} in
+                ws:rename:--|ws:rm:--|ws:takeover:--) kind=workspaces ;;
                 *) return 0 ;;
             esac
             ;;
@@ -29,7 +41,7 @@ __imx_complete() {
     output=$(command imx __complete "$kind" "$current") || return
     [[ -n $output ]] || return 0
     mapfile -t COMPREPLY <<< "$output"
-    if [[ $kind == sessions && ${COMP_WORDS[COMP_CWORD-1]} != -- ]]; then
+    if [[ ( $kind == sessions || $kind == ws || $kind == workspaces ) && ${COMP_WORDS[COMP_CWORD-1]} != -- ]]; then
         local name
         local -a names=()
         for name in "${COMPREPLY[@]}"; do
@@ -37,7 +49,7 @@ __imx_complete() {
         done
         COMPREPLY=("${names[@]}")
     fi
-    if [[ $kind == sessions && -z $current && ${#COMPREPLY[@]} -gt 1 && $COMP_POINT -eq ${#COMP_LINE} ]]; then
+    if [[ ( $kind == sessions || $kind == ws || $kind == workspaces ) && -z $current && ${#COMPREPLY[@]} -gt 1 && $COMP_POINT -eq ${#COMP_LINE} ]]; then
         printf '\n'
         printf '%s\n' "${COMPREPLY[@]}"
         printf '%s%s' "${PS1@P}" "$COMP_LINE"

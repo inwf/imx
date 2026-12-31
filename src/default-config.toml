@@ -9,9 +9,15 @@ show_session = true
 created_format = "%m-%d %H:%M:%S"
 
 [completion]
-# 启用 imx 命令和会话名称的 Tab 补全。
-# Enable Tab completion for imx commands and session names.
+# 启用 imx 命令、会话名和工作区名称的 Tab 补全。
+# Enable Tab completion for imx commands, sessions and workspaces.
 enabled = true
+
+[workspace]
+# 在整个终端底部边框居中显示工作区名称，使用 "#RRGGBB" 指定颜色。
+# Center the workspace name on the bottom border. Use "#RRGGBB" for the color.
+show_name = true
+name_color = "#969CD5"
 
 [panes]
 # 修改后在当前界面的会话或普通 shell 窗格中执行 imx reload 生效。

@@ -13,6 +13,7 @@ from test_pane_selection import select, selected, text_terminal
 from test_pane_copy import copy_text
 from test_prompt import configuration
 from test_readonly import observe
+from test_workspaces import spawn_workspace
 
 
 def reload_terminal(terminal, success=True):
@@ -34,6 +35,29 @@ def pane_environment(terminal):
     terminal.child.sendline(f"printf '%s' \"$IMX_WORKSPACE\" > {shlex.quote(str(target))}")
     terminal.wait(lambda: target.exists() and target.stat().st_size > 0)
     return dict(terminal.sessions.environment, IMX_WORKSPACE=target.read_text())
+
+
+def test_reload_workspace_label_and_shortcuts_without_restarting(sessions):
+    child = spawn_workspace(sessions)
+    child.expect_prompt()
+    child.wait_screen(lambda: "[dev]" in child.screen.display[-1])
+    pid = sessions.sessions()[0]["PID"]
+    path = configuration(sessions)
+    path.write_text("[workspace]\nshow_name = false\n")
+    child.sendline("imx reload")
+    child.wait_screen(lambda: "[dev]" not in child.screen.display[-1])
+    child.expect_prompt()
+    path.write_text("[workspace]\nname_color = '#92Ab01'\n[keybindings]\nworkspace_select = { key = 'F6' }\n")
+    child.sendline("imx reload")
+    child.wait_screen(lambda: "[dev]" in child.screen.display[-1])
+    index = child.screen.display[-1].index("[dev]") + 1
+    assert child.screen.buffer[child.screen.lines - 1][index].fg == "92ab01"
+    child.expect_prompt()
+    child.send("\x1b[17~")
+    child.expect_screen("Workspaces")
+    child.send("l")
+    child.expect(pexpect.EOF)
+    assert sessions.sessions()[0]["PID"] == pid
 
 
 def test_reload_inside_session_updates_split_and_detach_without_restarting(sessions):
@@ -371,3 +395,19 @@ def test_timed_out_reload_is_not_applied_after_interface_resumes(sessions):
     assert terminal.screen.buffer[0][50].fg == "969cd5"
     reload_terminal(terminal)
     terminal.wait(lambda: terminal.screen.buffer[0][50].fg == "abcdef")
+
+
+def test_workspace_reload_updates_detach_for_the_previous_interface(sessions):
+    child = sessions.spawn("original", initialize=False)
+    child.expect_prompt()
+    child.sendline("imx ws dev")
+    child.expect_screen("0: shell-1")
+    configuration(sessions).write_text("[keybindings]\ndetach = { key = 'F12' }\n")
+    child.sendline("imx reload")
+    child.expect_screen("Configuration reloaded.")
+    child.sendline("imx ws leave")
+    child.expect_screen("0: original")
+    child.send("\x1b[24~")
+    child.expect(pexpect.EOF)
+    sessions.wait(lambda: all(s["CLIENTS"] == "0" for s in sessions.sessions()))
+    assert [s["NAME"] for s in sessions.sessions()] == ["original", "shell-1"]
