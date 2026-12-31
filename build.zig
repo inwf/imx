@@ -52,7 +52,9 @@ pub fn build(b: *std.Build) void {
     });
     module.addOptions("build_options", options);
     module.addAnonymousImport("install.sh", .{ .root_source_file = b.path("install.sh") });
-    const exe = b.addExecutable(.{ .name = "imx", .root_module = module });
+    // Zig 0.17 的 x86_64 Debug 后端在 Ghostty 的向量比较中可能生成未对齐的 vmovdqa。
+    const use_llvm: ?bool = if (optimize == .debug and target.result.cpu.arch == .x86_64) true else null;
+    const exe = b.addExecutable(.{ .name = "imx", .root_module = module, .use_llvm = use_llvm });
     exe.link_function_sections = true;
     exe.link_data_sections = true;
     exe.link_gc_sections = true;
@@ -65,6 +67,6 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run imx").dependOn(&run.step);
-    const unit = b.addTest(.{ .root_module = module });
+    const unit = b.addTest(.{ .root_module = module, .use_llvm = use_llvm });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(unit).step);
 }

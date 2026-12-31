@@ -106,3 +106,31 @@ fn lookup(allocator: std.mem.Allocator, id: []const u8, live: bool) ![]u8 {
     try config.validateName(name[0 .. name.len - 1]);
     return try allocator.dupe(u8, name[0 .. name.len - 1]);
 }
+
+pub const Live = struct {
+    id: [32]u8,
+    name: []const u8,
+
+    fn less(_: void, left: Live, right: Live) bool {
+        return std.mem.lessThan(u8, left.name, right.name);
+    }
+};
+
+// 选择器持有打开时的身份。即便预览期间发生重命名，确认时仍然指向同一会话。
+pub fn listLive(arena: std.mem.Allocator, io: std.Io, root: *const config.Config) ![]const Live {
+    var result: std.ArrayList(Live) = .empty;
+    const dir = try (std.Io.Dir{ .handle = root.dir_fd }).openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (!isFile(entry.name) or !std.mem.endsWith(u8, entry.name, ".name")) continue;
+        const id = entry.name[9..41].*;
+        const name = resolveLive(arena, &id) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            continue;
+        };
+        try result.append(arena, .{ .id = id, .name = name });
+    }
+    std.mem.sort(Live, result.items, {}, Live.less);
+    return result.toOwnedSlice(arena);
+}

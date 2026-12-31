@@ -3,7 +3,7 @@ const vaxis = @import("vaxis");
 const config = @import("config.zig");
 const settings = @import("settings.zig");
 const sys = @import("sys.zig");
-const sessions = @import("sessions.zig");
+const identity = @import("session_identity.zig");
 const store = @import("workspace_store.zig");
 const render = @import("pane_render.zig");
 const Tile = @import("workspace_preview.zig").Tile;
@@ -29,7 +29,7 @@ pub fn label(screen: *vaxis.Screen, name: []const u8, options: settings.Workspac
 
 pub const Inactive = enum { detached, ended, unavailable };
 
-pub fn placeholder(screen: *vaxis.Screen, rect: render.Rect, offset: [2]u16, reason: Inactive, focused: bool) void {
+pub fn placeholder(screen: *vaxis.Screen, rect: render.Rect, offset: [2]u16, reason: Inactive, focused: bool, read_only: bool) void {
     const left = (rect.x + 1) -| offset[0];
     const right = @min(screen.width, (rect.x + rect.width - 1) -| offset[0]);
     const top = (rect.y + 1) -| offset[1];
@@ -42,8 +42,8 @@ pub fn placeholder(screen: *vaxis.Screen, rect: render.Rect, offset: [2]u16, rea
             .ended => "Session ended",
             .unavailable => "Session unavailable",
         },
-        if (reason == .ended) "Enter: new shell" else "Enter: reconnect",
-        if (reason == .ended) "S: select" else "S: select  N: new",
+        if (reason != .ended) "Enter: reconnect" else if (read_only) "Read-only workspace" else "Enter: new shell",
+        if (read_only) "Take over in picker" else if (reason == .ended) "S: select" else "S: select  N: new",
     };
     const first = top + (bottom -| (top + rows.len)) / 2;
     for (top..bottom) |y| {
@@ -66,7 +66,7 @@ pub const Picker = struct {
     tiles: std.ArrayList(Tile) = .empty,
     preview: ?Selection = null,
     workspaces: []const store.Entry,
-    sessions: []const []const u8,
+    sessions: []const identity.Live,
     tab: Tab,
     selected: usize = 0,
     first: usize = 0,
@@ -81,7 +81,7 @@ pub const Picker = struct {
         const workspaces = try store.list(memory, io);
         var root = try config.Config.openExisting(allocator, io);
         errdefer if (root) |*directory| directory.deinit();
-        const names = if (root) |*directory| try sessions.names(memory, io, directory, ".sock") else &.{};
+        const names = if (root) |*directory| try identity.listLive(memory, io, directory) else &.{};
         var result: Picker = .{ .allocator = allocator, .io = io, .arena = arena, .root = root, .workspaces = workspaces, .sessions = names, .tab = tab, .current = current, .replace = replace };
         result.reset();
         return result;
@@ -124,7 +124,7 @@ pub const Picker = struct {
     }
 
     fn nameAt(self: *const Picker, index: usize) []const u8 {
-        return if (self.tab == .workspaces) self.workspaces[index].name else self.sessions[index];
+        return if (self.tab == .workspaces) self.workspaces[index].name else self.sessions[index].name;
     }
 
     pub fn name(self: *const Picker) []const u8 {
@@ -170,7 +170,7 @@ pub const Picker = struct {
         if (rect.width < 5 or rect.height < 3) return;
         const tile = try self.tiles.addOne(self.allocator);
         tile.* = .{ .rect = rect, .title = pane.session, .focused = focused };
-        if (self.tab == .workspaces and pane.session_id == null) return;
+        if (pane.session_id == null) return;
         if (self.root) |*root| tile.connect(self.allocator, self.io, root, pane.session_id);
     }
 
@@ -184,7 +184,7 @@ pub const Picker = struct {
         const top = self.height(size.rows) + 1;
         const available = size.rows -| (top + 1);
         if (self.tab == .sessions) {
-            return self.appendTile(.{ .y = top, .width = size.cols, .height = available }, .{ .number = 0, .session = self.name() }, true);
+            return self.appendTile(.{ .y = top, .width = size.cols, .height = available }, .{ .number = 0, .session = self.name(), .session_id = &self.sessions[self.selected].id }, true);
         }
         const snapshot = self.workspaces[self.selected].snapshot orelse return;
         const extent = snapshot.geometry.extent;

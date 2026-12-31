@@ -185,7 +185,8 @@ def test_switch_workspace_drains_a_large_paste(sessions, output_bytes):
     finally:
         (sessions.path / "drain").touch()
     path = sessions.path / "received"
-    sessions.wait(lambda: path.exists() and path.stat().st_size >= len(packet))
+    # 切换已在放行前完成。Debug 后台逐字处理 512 KiB 输出可能需要十几秒。
+    sessions.wait(lambda: path.exists() and path.stat().st_size >= len(packet), timeout=30)
     assert path.read_bytes() == packet.encode()
     child.expect_screen("0: shell-1")
     leave(child)

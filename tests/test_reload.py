@@ -395,3 +395,19 @@ def test_timed_out_reload_is_not_applied_after_interface_resumes(sessions):
     assert terminal.screen.buffer[0][50].fg == "969cd5"
     reload_terminal(terminal)
     terminal.wait(lambda: terminal.screen.buffer[0][50].fg == "abcdef")
+
+
+def test_workspace_reload_updates_detach_for_the_previous_interface(sessions):
+    child = sessions.spawn("original", initialize=False)
+    child.expect_prompt()
+    child.sendline("imx ws dev")
+    child.expect_screen("0: shell-1")
+    configuration(sessions).write_text("[keybindings]\ndetach = { key = 'F12' }\n")
+    child.sendline("imx reload")
+    child.expect_screen("Configuration reloaded.")
+    child.sendline("imx ws leave")
+    child.expect_screen("0: original")
+    child.send("\x1b[24~")
+    child.expect(pexpect.EOF)
+    sessions.wait(lambda: all(s["CLIENTS"] == "0" for s in sessions.sessions()))
+    assert [s["NAME"] for s in sessions.sessions()] == ["original", "shell-1"]

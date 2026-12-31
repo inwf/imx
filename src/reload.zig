@@ -9,6 +9,8 @@ const cli = @import("cli.zig");
 pub const Listener = struct {
     fd: c_int,
     address: []u8,
+    command: [128]u8 = undefined,
+    command_len: usize = 0,
     request: ?struct { fd: c_int, deadline: i64, reply: ?[]u8 = null } = null,
 
     pub fn init(allocator: std.mem.Allocator) !Listener {
@@ -58,14 +60,14 @@ pub const Listener = struct {
                     }
                 }
             } else if (events & c.POLLIN != 0) {
-                var buffer: [16]u8 = undefined;
-                const count = (sys.read(request.fd, &buffer) catch |err| switch (err) {
+                const count = (sys.read(request.fd, &self.command) catch |err| switch (err) {
                     error.ConnectionClosed => @as(?usize, 0),
                     else => return err,
                 }) orelse return false;
                 if (count == 0) {
                     self.closeRequest(allocator);
-                } else if (std.mem.eql(u8, buffer[0..count], "reload")) {
+                } else if (std.mem.eql(u8, self.command[0..count], "reload") or std.mem.startsWith(u8, self.command[0..count], "ws-")) {
+                    self.command_len = count;
                     return true;
                 } else try self.respond(allocator, "imx: InvalidReloadRequest\n");
                 return false;
@@ -86,7 +88,7 @@ pub const Listener = struct {
     }
 };
 
-fn destination(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+pub fn destination(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const source = try @import("session_identity.zig").current(arena.allocator());
@@ -117,6 +119,16 @@ fn destination(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
 pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
     const address = try destination(allocator, io);
     defer allocator.free(address);
+    const reply = try exchange(allocator, address, "reload");
+    defer allocator.free(reply);
+    if (!std.mem.eql(u8, reply, "ok")) {
+        try sys.writeAll(2, reply, false);
+        return error.RequestFailed;
+    }
+    try sys.writeAll(1, "Configuration reloaded.\n", false);
+}
+
+pub fn exchange(allocator: std.mem.Allocator, address: []const u8, command: []const u8) ![]u8 {
     const endpoint = try context.address(address);
     const fd = try sys.check(c.socket(c.AF_UNIX, c.SOCK_SEQPACKET | c.SOCK_CLOEXEC, 0), "socket(reload)");
     defer sys.close(fd);
@@ -129,13 +141,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io) !void {
         };
     }
     try config.checkPeer(fd);
-    try sys.writeAll(fd, "reload", true);
+    try sys.writeAll(fd, command, true);
     var buffer: [8192]u8 = undefined;
     const count = (try sys.read(fd, &buffer)) orelse return error.ReloadTimeout;
     if (count == 0) return error.ConnectionClosed;
-    if (!std.mem.eql(u8, buffer[0..count], "ok")) {
-        try sys.writeAll(2, buffer[0..count], false);
-        return error.RequestFailed;
-    }
-    try sys.writeAll(1, "Configuration reloaded.\n", false);
+    return allocator.dupe(u8, buffer[0..count]);
 }
