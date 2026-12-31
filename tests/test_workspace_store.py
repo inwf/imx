@@ -51,6 +51,32 @@ def test_xdg_omitted_uses_home_for_saved_workspaces(sessions):
     assert [row["NAME"] for row in ws_rows(sessions)] == ["dev"]
 
 
+@pytest.mark.parametrize("rename,action", [(True, "\r"), (False, "t")])
+def test_stale_picker_entry_does_not_recreate_a_workspace(sessions, rename, action):
+    target = spawn_workspace(sessions, "build")
+    target.expect_prompt()
+    leave(target)
+    client = spawn_workspace(sessions)
+    client.expect_prompt()
+    client.send("\x1bsk")
+    client.expect_screen("Enter: open")
+    client.expect_screen("  build")
+    if rename:
+        sessions.run("ws", "rename", "build", "renamed")
+    else:
+        sessions.run("ws", "rm", "build")
+    client.send(action)
+    client.expect_screen("WorkspaceNotFound")
+    client.expect_screen("0: shell-2")
+    assert not list(workspace_files(sessions).glob("build.*"))
+    assert len(sessions.sessions()) == 2
+    if rename:
+        client.send("\x1b]")
+        client.expect_screen("[renamed]")
+        client.expect_screen("0: shell-1")
+    leave(client)
+
+
 def test_second_client_waits_for_the_first_committed_layout(sessions):
     sessions.run("ls")
     gate = sessions.home / ".local/state/imx/integration.lock"

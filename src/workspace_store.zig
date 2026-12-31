@@ -177,14 +177,24 @@ fn lockDirectory(fd: c_int, exclusive: bool) !void {
 
 pub fn open(allocator: Allocator, io: std.Io, name: []const u8) !*Store {
     try validateName(name);
-    return openIn(allocator, io, name, (try directory(allocator, io, true)).?);
+    return openIn(allocator, io, name, (try directory(allocator, io, true)).?, .create);
 }
 
-fn openIn(allocator: Allocator, io: std.Io, name: []const u8, dir: c_int) !*Store {
+pub fn openExisting(allocator: Allocator, io: std.Io, name: []const u8) !*Store {
+    try validateName(name);
+    const dir = (try directory(allocator, io, false)) orelse return error.WorkspaceNotFound;
+    return openIn(allocator, io, name, dir, .existing);
+}
+
+fn openIn(allocator: Allocator, io: std.Io, name: []const u8, dir: c_int, mode: enum { create, existing }) !*Store {
     errdefer sys.close(dir);
     // 只在注册连接时持有目录共享锁，防止重命名或删除使新连接锁住已移除的文件。
     try lockDirectory(dir, false);
     defer _ = c.flock(dir, c.LOCK_UN);
+    if (mode == .existing) {
+        const snapshot = (try workspaceFile(dir, name, .json)) orelse return error.WorkspaceNotFound;
+        sys.close(snapshot);
+    }
     const fd = (try workspaceFile(dir, name, .create_lock)).?;
     errdefer sys.close(fd);
     var slot = client_base;
@@ -534,7 +544,7 @@ pub fn printList(allocator: Allocator, io: std.Io, current: ?[]const u8) !void {
 
 fn testOpen(dir: std.Io.Dir) !*Store {
     const copy = try dir.openDir(std.testing.io, ".", .{ .iterate = true });
-    return openIn(std.testing.allocator, std.testing.io, "dev", copy.handle);
+    return openIn(std.testing.allocator, std.testing.io, "dev", copy.handle, .create);
 }
 
 test "workspace edits are exclusive, transfer after flush and retain all viewers" {
