@@ -14,9 +14,15 @@ show_session = true
 created_format = "%m-%d %H:%M:%S"
 
 [completion]
-# 启用 imx 命令和会话名称的 Tab 补全。
-# Enable Tab completion for imx commands and session names.
+# 启用 imx 命令、会话名和工作区名称的 Tab 补全。
+# Enable Tab completion for imx commands, sessions and workspaces.
 enabled = true
+
+[workspace]
+# 在整个终端底部边框居中显示工作区名称，使用 "#RRGGBB" 指定颜色。
+# Center the workspace name on the bottom border. Use "#RRGGBB" for the color.
+show_name = true
+name_color = "#969CD5"
 
 [panes]
 # 修改后在当前界面的会话或普通 shell 窗格中执行 imx reload 生效。
@@ -87,6 +93,12 @@ select_all = { key = 'a', alt = true }
 # 复制当前窗格的选中文字，外层终端需要支持并允许 OSC 52。
 # Copy selected text in the focused pane; the outer terminal must allow OSC 52.
 copy_selection = { key = 'c', alt = true }
+
+# 在命名工作区内打开选择器、切到上一个或下一个工作区。
+# Open the selector or switch to the previous or next workspace in a named workspace.
+workspace_select = { key = 's', alt = true }
+workspace_previous = { key = '[', alt = true }
+workspace_next = { key = ']', alt = true }
 
 # 按方向聚焦相邻窗格。
 # Focus a neighboring pane in the given direction.

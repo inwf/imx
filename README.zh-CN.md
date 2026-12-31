@@ -174,7 +174,7 @@ imx kill dev     # 终止会话
 
 执行 `imx` 会打开标题为 `0: shell` 的窗格。在任意窗格内再次执行 `imx`，效果与 `imx ls` 相同，列表中只显示命名会话。
 
-按下 **Alt+D** 将当前窗格左右分屏，按下 **Alt+Shift+D** 将当前窗格上下分屏。Alt 对应 macOS 的 Option。新窗格在当前聚焦窗格的工作目录启动普通 shell。高亮边框表示当前聚焦窗格。
+按下 **Alt+D** 将当前窗格左右分屏，按下 **Alt+Shift+D** 将当前窗格上下分屏。Alt 对应 macOS 的 Option。普通模式下，新窗格在当前聚焦窗格的工作目录启动普通 shell。高亮边框表示当前聚焦窗格。
 
 在普通 shell 窗格内执行 `imx attach <name>` 可以连接会话。窗格标题会显示会话名称，分离后返回该窗格的普通 shell。如果从外层终端通过 `imx attach <name>` 进入分屏界面，并且只剩下初始窗格，分离后会返回外层终端。
 
@@ -214,11 +214,27 @@ imx kill dev     # 终止会话
 
 每个窗格都可以继续分屏。开启鼠标模式且程序没有接管鼠标时，滚轮用于查看该窗格的历史。按下 **Alt+W** 关闭当前聚焦的窗格。对于可写会话，底边框默认会显示会话名称并请求确认。按下 **Enter** 会终止该会话及其中的程序，并断开其他客户端。按下 **Esc** 可以取消。设置 `panes.confirm_session_close = false` 后，按下 **Alt+W** 会立即终止会话。需要保留会话时，使用分离快捷键（默认 `Alt+\`）。关闭只读窗格会保留会话。关闭普通 shell 窗格时，其中的程序也会终止。在普通 shell 提示符下输入 `exit`，或者在命令行为空时按下 `Ctrl+D`，同样可以关闭窗格。最后一个窗格关闭后退出分屏界面。
 
-关闭终端会丢弃布局并终止窗格中的普通 shell，已经连接的会话继续运行。布局只保留在当前客户端内存中，不会保存到文件。可以通过 `keybindings.split_right`、`keybindings.split_down` 和 `keybindings.close_pane` 修改快捷键。
+普通模式下，关闭终端会丢弃布局并终止窗格中的普通 shell，命名会话继续运行。可以通过 `keybindings.split_right`、`keybindings.split_down` 和 `keybindings.close_pane` 修改快捷键。
 
-### 5. 按需配置
+### 5. 断开后恢复分屏布局
 
-执行 `imx`、`imx ls`、`imx list`、`imx attach <name>` 或 `imx read <name>` 时，如果 `~/.config/imx/config.toml` 不存在，程序会自动创建配置文件。文件包含会话名称提示、补全、`CREATED` 格式和窗格设置，并提供中英文注释。设置了非空的 `XDG_CONFIG_HOME` 时，文件创建在 `$XDG_CONFIG_HOME/imx/config.toml`。已有文件保留原有内容和权限。
+在外层终端运行 `imx ws dev`，底部边框正中会显示 `[dev]`。照常按 **Alt+D** 或 **Alt+Shift+D** 分屏。每个窗格都会启动一个独立会话，由 imx 自动命名，例如 `shell-1`。拖动边框和角落调整好布局后，可以直接关闭终端。下次运行 `imx ws dev` 就能恢复布局和焦点，重新连接仍在运行的会话。
+
+```bash
+imx ws            # 列出已保存的工作区
+imx ws dev        # 打开或返回 dev
+imx ws leave      # 离开 dev，保留全部会话
+```
+
+按 **Alt+S** 打开工作区选择器，再按 **Tab** 可以选择已有会话，直接添加到新窗格。其他终端同时进入同一工作区时默认只读。在选择器中选中工作区并按 **t** 可接管，原编辑客户端会离开该工作区。
+
+同一会话可以出现在多个工作区。**Alt+W** 默认需要确认，确认后会终止可写会话，影响所有连接。仅分离当前连接请用 **`Alt+\`**。
+
+工作区文件保存布局和会话引用。主机重启后布局仍在，之前的进程已经结束。共享、只读连接和异常恢复见[命名工作区](docs/usage.md#命名工作区)。
+
+### 6. 按需配置
+
+执行 `imx`、`imx ls`、`imx list`、`imx attach <name>`、`imx read <name>` 或 `imx ws <name>` 时，如果 `~/.config/imx/config.toml` 不存在，程序会自动创建配置文件。文件包含会话名称提示、补全、`CREATED` 格式和窗格设置，并提供中英文注释。设置了非空的 `XDG_CONFIG_HOME` 时，文件创建在 `$XDG_CONFIG_HOME/imx/config.toml`。已有文件保留原有内容和权限。
 
 自动生成的配置文件包含以下默认设置：
 
@@ -231,6 +247,10 @@ created_format = "%m-%d %H:%M:%S"
 
 [completion]
 enabled = true
+
+[workspace]
+show_name = true
+name_color = "#969CD5"
 
 [panes]
 mouse = false
@@ -250,17 +270,19 @@ move_preview_opacity = 25
 imx reload
 ```
 
-该命令重新加载当前界面的全部快捷键和窗格设置，包括移动预览的配色和不透明度。只读窗格也会应用新设置。配置路径沿用界面启动时的设置，保留会话、历史、焦点、临时全屏状态和布局比例。配置错误或文件缺失时保留当前设置并报告错误，其他界面保持各自的设置。界面及其中的客户端需要支持重新加载。在会话内部执行时，还需要后台支持。详细行为见[重新加载配置](docs/usage.md#重新加载配置)。
+该命令重新加载当前界面的全部快捷键、工作区名称显示和窗格设置，包括移动预览的配色和不透明度。只读窗格也会应用新设置。配置路径沿用界面启动时的设置，保留会话、历史、焦点、临时全屏状态和布局比例。配置错误或文件缺失时保留当前设置并报告错误，其他界面保持各自的设置。界面及其中的客户端需要支持重新加载。在会话内部执行时，还需要后台支持。详细行为见[重新加载配置](docs/usage.md#重新加载配置)。
 
 - **`prompt.show_session`**：会话中新启动的 Bash、Zsh 和 Fish 在原有提示符前显示 `[dev] `，保留提示符原来的路径、颜色和主题。下一次执行 `imx attach` 时，程序把集成代码写入 shell 初始化文件，以 `# BEGIN imx shell integration` 和 `# END imx shell integration` 标记。改为 `false` 后再次进入会话即可移除。默认值为 `true`，省略该选项时也会启用。
 - **`list.created_format`**：用 `strftime` 字段设置 `CREATED` 列的格式。默认显示为 `10-30 14:05:09`，`%Y-%m-%d %H:%M:%S` 会带上年份。
-- **`completion.enabled`**：开启或关闭命令和会话名称的 Tab 补全。默认值为 `true`。
+- **`completion.enabled`** 控制命令、会话名和工作区名称的 Tab 补全。默认值为 `true`。
+- **`workspace.show_name`** 控制底部边框是否显示工作区名称，默认开启。**`workspace.name_color`** 设置名称颜色，默认 `"#969CD5"`。
+- **`keybindings.workspace_select`**、**`workspace_previous`** 和 **`workspace_next`** 分别打开选择器、切换到上一个和下一个工作区，默认使用 Alt+S、`Alt+[` 和 `Alt+]`。
 - **`panes.mouse`**：开启 imx 的鼠标聚焦、拖动分隔线、滚轮浏览历史、窗格内文字选择，以及 `imx select` 中的会话选择和预览历史滚动。默认值为 `false`，省略时也关闭；普通 shell 中的选择和复制交给终端处理。新打开的 `imx select` 会读取当前设置。
 - **`panes.focused_border_color`**：使用 `"#RRGGBB"` 字符串设置聚焦窗格的边框和标题颜色，默认值为 `"#969CD5"`，省略时也使用此颜色。会话窗格和普通 shell 窗格均适用。
 - **`panes.move_source_color`**、**`panes.move_target_color`** 和 **`panes.move_blocked_color`** 分别设置拖动角落时原窗格、目标预览和空间不足提示的颜色，格式均为 `"#RRGGBB"`。提示文字会根据背景颜色自动选择黑色或白色。
 - **`panes.move_preview_opacity`** 设置目标颜色与原有背景混合时的不透明度，接受 `0` 至 `100` 的整数，默认值为 `25`。设为 `0` 时仅显示边框和提示，设为 `100` 时高亮区域的背景完全使用目标颜色。
 - **`panes.horizontal_gap` / `panes.vertical_gap`**：分别设置相邻窗格边框之间的空白列数、空白行数。默认均为 `0`，接受 `0` 至 `255` 的整数。
-- **`keybindings.split_right`**、**`keybindings.split_down`**：分别将当前窗格左右分屏、上下分屏，默认使用 Alt+D、Alt+Shift+D；`alt` 对应 macOS 的 Option。新窗格在当前目录启动普通 shell。重复的快捷键会报告配置错误。
+- **`keybindings.split_right`**、**`keybindings.split_down`** 分别将当前窗格左右分屏、上下分屏，默认使用 Alt+D、Alt+Shift+D。macOS 使用 Option 键。新窗格继承当前目录，在工作区内启动命名会话，普通模式下启动普通 shell。
 - **`panes.confirm_session_close`** 控制关闭窗格并终止可写会话时的确认提示。按下 **Enter** 确认，默认值为 `true`。
 - **`keybindings.close_pane`**：关闭当前聚焦的窗格，默认使用 Alt+W。关闭只读连接会保留会话。
 - **`keybindings.zoom_pane`**：临时放大当前窗格，再次使用恢复原有布局，默认 Alt+Z。
@@ -277,7 +299,7 @@ imx reload
 
 `imx` 命令通过私有运行目录中各个会话的 Unix socket 与对应后台进程通信。每个后台持有所属会话的 PTY，并使用 Ghostty 的 `ghostty-vt` 库维护实时的终端状态，包括屏幕内容、颜色和历史。重新连接时把这份状态恢复到终端，`imx cat` 则把同一份状态转换为纯文本。
 
-交互客户端为每个窗格管理一个 PTY 和一份终端状态。libvaxis 绘制窗格及其边框，Ghostty 按照各个窗格启用的终端模式编码键盘和鼠标输入。窗格布局和普通 shell 随该客户端结束，会话后台各自保持独立的生命周期。
+交互客户端为每个窗格管理一个 PTY 和一份终端状态。libvaxis 绘制窗格及其边框，Ghostty 按照各个窗格启用的终端模式编码键盘和鼠标输入。普通 shell 随该客户端结束。命名工作区会自动保存布局，每个会话后台各自独立运行。
 
 | 命令                        | 功能                                     |
 | --------------------------- | ---------------------------------------- |
@@ -285,6 +307,12 @@ imx reload
 | `imx attach dev`            | 创建或进入 `dev`；在会话内部执行时，将当前终端切换到 `dev` |
 | `imx read dev`              | 只读连接已有 `dev`，在本地浏览历史，保持程序输入和终端尺寸 |
 | `imx list`、`imx ls`        | 查看全部会话                             |
+| `imx ws`                    | 列出已保存的工作区 |
+| `imx ws dev`                | 创建、恢复或切换到工作区 `dev` |
+| `imx ws leave`              | 离开当前工作区，保留其中的会话 |
+| `imx ws takeover dev`       | 接管 `dev`，省略名称时接管当前工作区 |
+| `imx ws rename dev work`    | 重命名无人连接的工作区 |
+| `imx ws rm dev`             | 删除无人连接的工作区布局，保留会话 |
 | `imx select`               | 交互选择会话并实时预览                   |
 | `imx cat dev`               | 输出保留的历史和当前屏幕文字             |
 | `imx detach`                | 在会话内部执行，分离该会话的全部连接     |
@@ -347,9 +375,10 @@ imx reload
 | `SHELL`           | 创建新会话时运行的 shell；未设置时使用 `/bin/sh`             |
 | `IMX_SESSION`     | 当前会话名称，提示符集成会在重命名后更新此变量               |
 | `IMX_SESSION_ID`  | imx 自动设置的内部会话标识，供命令在重命名后定位当前会话     |
-| `IMX_WORKSPACE`   | imx 为普通 shell 窗格和连接客户端设置的内部界面地址，用于重新加载配置 |
+| `IMX_WORKSPACE`   | 内部界面地址，供重载配置和工作区命令使用 |
 | `IMX_DIR`         | 指定绝对路径的运行目录，优先于 `XDG_RUNTIME_DIR`             |
 | `XDG_RUNTIME_DIR` | 未设置 `IMX_DIR` 时，使用该目录下的 `imx/`                   |
+| `XDG_STATE_HOME`  | 将命名布局保存在该目录下的 `imx/workspaces/`，默认使用 `~/.local/state` |
 | `XDG_CONFIG_HOME` | 存放 `imx/config.toml`，并决定 Fish 的配置目录               |
 | `XDG_DATA_DIRS`   | Bash 和 Fish 在自定义前缀下查找补全文件                      |
 | `ZDOTDIR`         | 选择 Zsh 提示符集成使用的初始化文件                          |
@@ -370,7 +399,7 @@ imx uninstall
 
 从 v0.4.1 升级时，已有共享后台继续管理所在运行目录，直到其中的全部会话结束，后续创建的会话使用独立后台。过渡行为见[更新说明](docs/usage.md#更新)，客户端和后台的版本要求见[切换会话](docs/usage.md#切换会话)。
 
-`imx uninstall` 终止当前用户的全部 imx 会话，删除可执行文件、安装的许可证和补全文件、配置文件、记录中的 shell 集成以及记录过的运行文件。工作目录中的用户文件保留。
+`imx uninstall` 终止当前用户的全部 imx 会话，删除可执行文件、安装的许可证和补全文件、配置文件、记录中的 shell 集成以及记录过的运行文件。工作区只清理当前状态目录中可识别且无人连接的布局。工作目录中的用户文件保留。
 
 <details>
 <summary><strong>更新和卸载涉及的内容</strong></summary>

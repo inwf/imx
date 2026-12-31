@@ -13,7 +13,7 @@ def test_information_flags_leave_runtime_and_configuration_untouched(sessions, a
     assert not (sessions.home / ".local/state/imx").exists()
 
 
-@pytest.mark.parametrize("command", ["attach", "read", "list", "ls", "select", "cat", "detach", "kill", "rename", "reload", "update", "uninstall", "help"])
+@pytest.mark.parametrize("command", ["attach", "read", "list", "ls", "ws", "select", "cat", "detach", "kill", "rename", "reload", "update", "uninstall", "help"])
 def test_command_help_precedes_configuration_and_execution(sessions, command):
     path = configuration(sessions)
     path.parent.mkdir(parents=True)
@@ -53,6 +53,20 @@ def test_command_help_precedes_configuration_and_execution(sessions, command):
     (("reload", "extra"), "extra"),
     (("reload", "--unknown"), "--unknown"),
     (("reload",), "ReloadOutsideWorkspace"),
+    (("ws", "dev", "extra"), "extra"),
+    (("ws", "rename", "dev"), "Missing workspace name"),
+    (("ws", "rename", "dev", "leave"), "Invalid workspace name 'leave'"),
+    (("ws", "rm"), "Missing workspace name"),
+    (("ws", "rm", "../bad"), "Invalid workspace name '../bad'"),
+    (("ws", "leave", "extra"), "extra"),
+    (("ws", "takeover", "dev", "extra"), "extra"),
+    (("ws", "dev"), "TerminalRequired"),
+    (("ws", "takeover", "dev"), "TerminalRequired"),
+    (("ws", "--", "-dash"), "TerminalRequired"),
+    (("ws", "--", "rm", "dev"), "Unexpected argument"),
+    (("ws", "--", "leave"), "Invalid workspace name 'leave'"),
+    (("ws", "--unknown"), "--unknown"),
+    (("ws", ".."), "Invalid workspace name '..'"),
 ])
 def test_argument_errors_are_specific_and_leave_runtime_untouched(sessions, arguments, message):
     result = sessions.run(*arguments, check=False)
@@ -94,6 +108,12 @@ def test_separator_allows_session_names_that_look_like_options(sessions, name):
     ("[panes]\nmove_target_color = 'gold'\n", "panes.move_target_color", "expected # followed by six hexadecimal digits (#RRGGBB)"),
     ("[panes]\nmove_blocked_color = '#abc'\n", "panes.move_blocked_color", "expected # followed by six hexadecimal digits (#RRGGBB)"),
     ("[panes]\nmove_preview_opacity = 101\n", "panes.move_preview_opacity", "expected an integer from 0 to 100"),
+    ("workspace = false\n", "workspace", "expected a table"),
+    ("[workspace]\nshow_name = 0\n", "workspace.show_name", "expected a boolean"),
+    ("[workspace]\nname_color = true\n", "workspace.name_color", "expected a string in #RRGGBB format"),
+    ("[workspace]\nname_color = 'gold'\n", "workspace.name_color", "expected # followed by six hexadecimal digits"),
+    ("[workspace]\nunknown = true\n", "workspace.unknown", "unknown configuration option"),
+    ("[keybindings]\nworkspace_previous = { key = ']', alt = true }\n", "keybindings.workspace_next", "shortcut conflicts with keybindings.workspace_previous"),
 ])
 def test_configuration_errors_identify_file_option_and_requirement(sessions, contents, key, message):
     path = configuration(sessions)

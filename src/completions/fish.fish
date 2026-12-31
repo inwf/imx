@@ -13,6 +13,12 @@ function __imx_candidates
                     else
                         set kind sessions
                     end
+                case ws
+                    if string match -q -- '-*' "$current"
+                        set kind options-ws
+                    else
+                        set kind ws
+                    end
                 case help
                     set kind help
                 case list ls select detach reload update uninstall
@@ -21,17 +27,25 @@ function __imx_candidates
                     return
             end
         case 3
-            test "$words[3]" = --; or return
-            switch $words[2]
-                case attach read cat kill rename
+            switch "$words[2]:$words[3]"
+                case attach:-- read:-- cat:-- kill:-- rename:--
                     set kind sessions
+                case ws:-- ws:rename ws:rm ws:takeover
+                    set kind workspaces
+                case '*'
+                    return
+            end
+        case 4
+            switch "$words[2]:$words[3]:$words[4]"
+                case ws:rename:-- ws:rm:-- ws:takeover:--
+                    set kind workspaces
                 case '*'
                     return
             end
         case '*'
             return
     end
-    if test "$kind" = sessions; and test "$words[-1]" != --
+    if contains -- "$kind" sessions ws workspaces; and test "$words[-1]" != --
         command imx __complete "$kind" "$current" | string match -v -- '-*'
     else
         command imx __complete "$kind" "$current"

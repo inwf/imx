@@ -194,6 +194,7 @@ def main():
             "prompt": {"show_session": True},
             "list": {"created_format": "%m-%d %H:%M:%S"},
             "completion": {"enabled": True},
+            "workspace": {"show_name": True, "name_color": "#969CD5"},
             "panes": {
                 "mouse": False, "confirm_session_close": True, "focused_border_color": "#969CD5",
                 "move_source_color": "#54E1CE", "move_target_color": "#969CD5",

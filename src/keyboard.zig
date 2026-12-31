@@ -32,6 +32,16 @@ pub const Action = enum {
     focus_7,
     focus_8,
     focus_9,
+    workspace_select,
+    workspace_previous,
+    workspace_next,
+
+    pub fn namedOnly(self: Action) bool {
+        return switch (self) {
+            .workspace_select, .workspace_previous, .workspace_next => true,
+            else => false,
+        };
+    }
 };
 pub const Modifiers = vaxis.Key.Modifiers;
 
@@ -96,6 +106,9 @@ pub const Bindings = struct {
     focus_7: Binding = .{ .codepoint = '7', .mods = .{ .alt = true } },
     focus_8: Binding = .{ .codepoint = '8', .mods = .{ .alt = true } },
     focus_9: Binding = .{ .codepoint = '9', .mods = .{ .alt = true } },
+    workspace_select: Binding = .{ .codepoint = 's', .mods = .{ .alt = true } },
+    workspace_previous: Binding = .{ .codepoint = '[', .mods = .{ .alt = true } },
+    workspace_next: Binding = .{ .codepoint = ']', .mods = .{ .alt = true } },
 
     fn action(self: Bindings, event: vaxis.Event, bytes: []const u8) ?Action {
         if (event != .key_press) return null;
@@ -178,6 +191,7 @@ pub const Input = struct {
     decoder: Decoder = .{},
     bindings: Bindings = .{},
     workspace: bool = false,
+    named_workspace: bool = false,
     report_events: bool = false,
     pending: [read_size]u8 = undefined,
     pending_len: usize = 0,
@@ -267,13 +281,8 @@ pub const Input = struct {
                         .paste_start => self.pasting = true,
                         .paste_end => self.pasting = false,
                         else => {
-                            if (self.bindings.action(event, self.pending[0..self.pending_len])) |action| {
-                                if (self.workspace == (action != .detach)) {
-                                    const shortcut = self.pending[0..self.pending_len];
-                                    self.pending_len = 0;
-                                    self.deadline = null;
-                                    return .{ .bytes = self.output[0..self.output_len], .action = action, .shortcut = shortcut, .event = if (self.report_events) event else null };
-                                }
+                            if (self.boundAction(event, self.pending[0..self.pending_len])) |shortcut| {
+                                return .{ .bytes = self.output[0..self.output_len], .action = shortcut, .shortcut = self.takePending(), .event = if (self.report_events) event else null };
                             }
                         },
                     }
@@ -290,16 +299,28 @@ pub const Input = struct {
     }
 
     pub fn expire(self: *Input) Result {
-        const action = self.escapeAction();
+        // 传统终端用 CSI 和 OSC 的起始字节表示 Alt+[ 和 Alt+]。只在序列超时后再认作按键。
+        if (self.named_workspace and !self.pasting and self.pending_len == 2 and self.pending[0] == 0x1b and (self.pending[1] == '[' or self.pending[1] == ']')) {
+            const event: vaxis.Event = .{ .key_press = .{ .codepoint = self.pending[1], .mods = .{ .alt = true } } };
+            if (self.boundAction(event, self.pending[0..2])) |shortcut| {
+                return .{ .bytes = "", .action = shortcut, .event = event, .shortcut = self.takePending() };
+            }
+        }
+        const shortcut = self.escapeAction();
         const event: ?vaxis.Event = if (self.report_events and !self.pasting and self.pending_len == 1 and self.pending[0] == 0x1b) .{ .key_press = .{ .codepoint = vaxis.Key.escape } } else null;
         const bytes = self.takePending();
-        return .{ .bytes = if (action == null) bytes else "", .action = action, .event = event, .shortcut = if (action != null) bytes else "" };
+        return .{ .bytes = if (shortcut == null) bytes else "", .action = shortcut, .event = event, .shortcut = if (shortcut != null) bytes else "" };
     }
 
     fn escapeAction(self: *Input) ?Action {
         if (self.pasting or self.pending_len != 1 or self.pending[0] != 0x1b) return null;
-        const action = self.bindings.action(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }, "\x1b") orelse return null;
-        return if (self.workspace == (action != .detach)) action else null;
+        return self.boundAction(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }, "\x1b");
+    }
+
+    fn boundAction(self: *const Input, event: vaxis.Event, bytes: []const u8) ?Action {
+        const shortcut = self.bindings.action(event, bytes) orelse return null;
+        if (shortcut.namedOnly() and !self.named_workspace) return null;
+        return if (self.workspace == (shortcut != .detach)) shortcut else null;
     }
 
     pub fn takePending(self: *Input) []const u8 {
@@ -462,5 +483,32 @@ test "paste bypasses key decoding at every read boundary, including false termin
         try std.testing.expectEqualStrings(body, text.buffered());
         try std.testing.expect(!keys.pasting and !client.pasting);
         try std.testing.expectEqual(Action.detach, (try client.feed("\x1b\\", 0)).action.?);
+    }
+}
+
+test "workspace shortcuts leave plain panes and terminal replies intact" {
+    for ([_][]const u8{ "\x1bs", "\x1b[91;3u", "\x1b[93;3u" }, [_]Action{ .workspace_select, .workspace_previous, .workspace_next }) |bytes, action| {
+        var named: Input = .{ .workspace = true, .named_workspace = true };
+        var plain: Input = .{ .workspace = true };
+        try std.testing.expectEqual(action, (try named.feed(bytes, 0)).action.?);
+        const passthrough = try plain.feed(bytes, 0);
+        try std.testing.expectEqual(null, passthrough.action);
+        try std.testing.expectEqualStrings(bytes, passthrough.bytes);
+    }
+    for ([_][]const u8{ "\x1b[", "\x1b]" }, [_]Action{ .workspace_previous, .workspace_next }) |bytes, action| {
+        var named: Input = .{ .workspace = true, .named_workspace = true };
+        var plain: Input = .{ .workspace = true };
+        try std.testing.expectEqual(null, (try named.feed(bytes, 0)).action);
+        try std.testing.expectEqual(null, (try plain.feed(bytes, 0)).action);
+        try std.testing.expectEqual(action, named.expire().action.?);
+        try std.testing.expectEqualStrings(bytes, plain.expire().bytes);
+    }
+    for ([_][]const u8{ "\x1b[A", "\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\", "\x1b[200~\x1bs\x1b[\x1b]\x1b[201~" }) |packet| {
+        var named: Input = .{ .workspace = true, .named_workspace = true };
+        _ = try named.feed(packet[0..2], 0);
+        const result = try named.feed(packet[2..], 1);
+        try std.testing.expectEqual(null, result.action);
+        try std.testing.expectEqualStrings(packet, result.bytes);
+        try std.testing.expectEqual(null, named.deadline);
     }
 }
