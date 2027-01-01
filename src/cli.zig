@@ -158,7 +158,7 @@ pub fn parse(allocator: std.mem.Allocator, arguments: []const []const u8) !Resul
 fn description(command: Command) []const u8 {
     return switch (command) {
         .ws =>
-        \\Save and restore pane layouts with independent sessions.
+        \\Save and restore pane layouts, focus and session links.
         \\  imx ws                    List workspaces
         \\  imx ws <name>             Create, restore or switch workspace
         \\  imx ws leave              Leave the workspace and keep sessions running
@@ -166,7 +166,9 @@ fn description(command: Command) []const u8 {
         \\  imx ws rename <old> <new> Rename an idle workspace
         \\  imx ws rm <name>          Delete an idle layout and keep sessions running
         \\
-        \\Alt+D and Alt+Shift+D create sessions in a named workspace.
+        \\New workspaces and splits (Alt+D or Alt+Shift+D) start plain shells.
+        \\Shells keep running while switching workspaces in this interface.
+        \\Leaving ends local shells. Run imx attach <name> to keep a program running.
         \\Alt+S opens the workspace selector. Alt+[ and Alt+] switch workspaces.
         \\In the selector, use Tab to add an existing session, L to leave, or T to
         \\take over a workspace. Taking over disconnects the previous editor.

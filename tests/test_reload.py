@@ -13,7 +13,7 @@ from test_pane_selection import select, selected, text_terminal
 from test_pane_copy import copy_text
 from test_prompt import configuration
 from test_readonly import observe
-from test_workspaces import spawn_workspace
+from test_workspaces import attach, spawn_workspace
 
 
 def reload_terminal(terminal, success=True):
@@ -41,6 +41,7 @@ def test_reload_workspace_label_and_shortcuts_without_restarting(sessions):
     child = spawn_workspace(sessions)
     child.expect_prompt()
     child.wait_screen(lambda: "[dev]" in child.screen.display[-1])
+    attach(child, "reloadable")
     pid = sessions.sessions()[0]["PID"]
     path = configuration(sessions)
     path.write_text("[workspace]\nshow_name = false\n")
@@ -401,7 +402,7 @@ def test_workspace_reload_updates_detach_for_the_previous_interface(sessions):
     child = sessions.spawn("original", initialize=False)
     child.expect_prompt()
     child.sendline("imx ws dev")
-    child.expect_screen("0: shell-1")
+    child.expect_screen("0: shell ")
     configuration(sessions).write_text("[keybindings]\ndetach = { key = 'F12' }\n")
     child.sendline("imx reload")
     child.expect_screen("Configuration reloaded.")
@@ -410,4 +411,4 @@ def test_workspace_reload_updates_detach_for_the_previous_interface(sessions):
     child.send("\x1b[24~")
     child.expect(pexpect.EOF)
     sessions.wait(lambda: all(s["CLIENTS"] == "0" for s in sessions.sessions()))
-    assert [s["NAME"] for s in sessions.sessions()] == ["original", "shell-1"]
+    assert [s["NAME"] for s in sessions.sessions()] == ["original"]

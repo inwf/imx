@@ -13,7 +13,7 @@ import pytest
 
 from conftest import ScreenProcess
 from test_rename import request_failure
-from test_workspaces import leave, saved, spawn_workspace, ws_rows
+from test_workspaces import attach, leave, saved, spawn_workspace, ws_rows
 
 
 @contextmanager
@@ -24,9 +24,11 @@ def managed(sessions, *arguments):
         listener.bind("\0" + address)
         listener.listen()
         listener.settimeout(5)
+        command = list(arguments) if arguments[0] == "attach" else ["__workspace", *arguments]
         child = ScreenProcess(
-            str(sessions.binary), ["__workspace", *arguments], cwd=str(sessions.path),
-            env=dict(sessions.environment, IMX_PANE=address, IMX_WORKSPACE=address, IMX_PANE_READ_ONLY="1"),
+            str(sessions.binary), command, cwd=str(sessions.path),
+            env=dict(sessions.environment, IMX_PANE=address, IMX_WORKSPACE=address, IMX_PANE_READ_ONLY="1",
+                     IMX_PANE_BINDING="1"),
             dimensions=(12, 60), encoding="utf-8", timeout=5,
         )
         sessions.clients.append(child)
@@ -38,7 +40,7 @@ def managed(sessions, *arguments):
 
 def test_managed_session_names_and_switch_notifications(sessions):
     sessions.spawn("shell-1")
-    with managed(sessions, "new") as (child, control, state):
+    with managed(sessions, "attach", "shell-2") as (child, control, state):
         assert state["session"] == "shell-2"
         assert not state["read_only"]
         child.expect_prompt()
@@ -56,7 +58,7 @@ def test_managed_session_names_and_switch_notifications(sessions):
 
 
 def test_workspace_restore_follows_identity_and_does_not_resize_an_existing_writer(sessions):
-    with managed(sessions, "new") as (child, _, state):
+    with managed(sessions, "attach", "shell-2") as (child, _, state):
         child.expect_prompt()
         child.send("\x1b\\")
         child.expect(pexpect.EOF)
@@ -93,7 +95,7 @@ def test_workspace_rejects_an_unrelated_session_before_resizing_or_terminating_i
 
 
 def test_workspace_drain_waits_for_input_across_independent_channels(sessions):
-    with managed(sessions, "new") as (child, control, _):
+    with managed(sessions, "attach", "shell-2") as (child, control, _):
         child.expect_prompt()
         setup = "stty raw -echo; printf 'DRAIN_%s' READY; exec cat > received\n"
         child.send(setup)
@@ -115,16 +117,13 @@ def test_workspaces_create_independent_shells_concurrently(sessions):
     with gate.open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         clients = [spawn_workspace(sessions, name) for name in names]
-    for child in clients:
-        child.expect_prompt()
+        for child in clients:
+            child.expect_prompt()
     for child in clients:
         leave(child)
-    rows = sessions.sessions()
-    assert rows[0] == existing
-    assert len(rows) == len(names) + 1
+    assert sessions.sessions() == [existing]
     records = [saved(sessions, name)["panes"][0] for name in names]
-    assert len({r["session_id"] for r in records}) == len(names)
-    assert {r["session"] for r in records} == {s["NAME"] for s in rows[1:]}
+    assert all(r["session_id"] is None and not r["session"] for r in records)
 
 
 def test_workspace_switch_and_close_follow_renamed_session(sessions):
@@ -149,13 +148,14 @@ def test_workspace_switch_and_close_follow_renamed_session(sessions):
     restored.expect_screen("Terminate session renamed")
     restored.send("\r")
     restored.expect(pexpect.EOF)
-    assert {s["NAME"] for s in sessions.sessions()} == {"shell-1", "target"}
+    assert {s["NAME"] for s in sessions.sessions()} == {"target"}
     assert "ALIVE" in sessions.command(replacement, "printf 'ALIVE\\n'")
 
 
 def test_reused_name_cannot_restore_or_close_an_unrelated_session(sessions):
     child = spawn_workspace(sessions)
     child.expect_prompt()
+    attach(child, "shell-1")
     leave(child)
     sessions.run("kill", "shell-1")
     replacement = sessions.spawn("shell-1")
@@ -176,6 +176,7 @@ def switch_with_pending_paste(sessions, output_bytes=0):
     leave(other)
     child = spawn_workspace(sessions)
     child.expect_prompt()
+    attach(child, "paste")
     child.sendline("stty raw -echo; printf '\\033[?2004hPASTE_%s' READY; "
                    "while [[ ! -e drain ]]; do sleep 0.01; done; "
                    f"printf '%*s' {output_bytes} ''; exec cat >received")
@@ -184,7 +185,7 @@ def switch_with_pending_paste(sessions, output_bytes=0):
     try:
         child.send(packet + "\x1b]")
         child.wait_screen(lambda: "[ops]" in child.screen.display[-1])
-        child.expect_screen("0: shell-1")
+        child.expect_screen("0: shell ")
         yield child, packet
     finally:
         (sessions.path / "drain").touch()

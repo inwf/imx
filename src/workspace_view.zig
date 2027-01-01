@@ -27,7 +27,7 @@ pub fn label(screen: *vaxis.Screen, name: []const u8, options: settings.Workspac
     text(screen, x + n + 2, y, "] ", style);
 }
 
-pub const Inactive = enum { detached, ended, unavailable };
+pub const Inactive = enum { detached, ended, unavailable, local_shell };
 
 pub fn placeholder(screen: *vaxis.Screen, rect: render.Rect, offset: [2]u16, reason: Inactive, focused: bool, read_only: bool) void {
     const left = (rect.x + 1) -| offset[0];
@@ -40,10 +40,11 @@ pub fn placeholder(screen: *vaxis.Screen, rect: render.Rect, offset: [2]u16, rea
         switch (reason) {
             .detached => "Detached",
             .ended => "Session ended",
+            .local_shell => "Local shell",
             .unavailable => "Session unavailable",
         },
-        if (reason != .ended) "Enter: reconnect" else if (read_only) "Read-only workspace" else "Enter: new shell",
-        if (read_only) "Take over in picker" else if (reason == .ended) "S: select" else "S: select  N: new",
+        if (reason == .detached or reason == .unavailable) "Enter: reconnect" else if (read_only) "Read-only workspace" else "Enter: new shell",
+        if (read_only) "Take over in picker" else if (reason == .ended) "S: select" else "S: select  N: shell",
     };
     const first = top + (bottom -| (top + rows.len)) / 2;
     for (top..bottom) |y| {
@@ -169,7 +170,7 @@ pub const Picker = struct {
     fn appendTile(self: *Picker, rect: render.Rect, pane: store.Pane, focused: bool) !void {
         if (rect.width < 5 or rect.height < 3) return;
         const tile = try self.tiles.addOne(self.allocator);
-        tile.* = .{ .rect = rect, .title = pane.session, .focused = focused };
+        tile.* = .{ .rect = rect, .title = if (pane.session_id == null) "shell" else pane.session, .focused = focused, .local_shell = pane.session_id == null };
         if (pane.session_id == null) return;
         if (self.root) |*root| tile.connect(self.allocator, self.io, root, pane.session_id);
     }

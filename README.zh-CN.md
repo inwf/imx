@@ -174,7 +174,7 @@ imx kill dev     # 终止会话
 
 执行 `imx` 会打开标题为 `0: shell` 的窗格。在任意窗格内再次执行 `imx`，效果与 `imx ls` 相同，列表中只显示命名会话。
 
-按下 **Alt+D** 将当前窗格左右分屏，按下 **Alt+Shift+D** 将当前窗格上下分屏。Alt 对应 macOS 的 Option。普通模式下，新窗格在当前聚焦窗格的工作目录启动普通 shell。高亮边框表示当前聚焦窗格。
+按下 **Alt+D** 将当前窗格左右分屏，按下 **Alt+Shift+D** 将当前窗格上下分屏。Alt 对应 macOS 的 Option。新窗格在当前聚焦窗格的工作目录启动普通 shell。高亮边框表示当前聚焦窗格。
 
 在普通 shell 窗格内执行 `imx attach <name>` 可以连接会话。窗格标题会显示会话名称，分离后返回该窗格的普通 shell。如果从外层终端通过 `imx attach <name>` 进入分屏界面，并且只剩下初始窗格，分离后会返回外层终端。
 
@@ -218,15 +218,17 @@ imx kill dev     # 终止会话
 
 ### 5. 断开后恢复分屏布局
 
-在外层终端运行 `imx ws dev`，底部边框正中会显示 `[dev]`。照常按 **Alt+D** 或 **Alt+Shift+D** 分屏。每个窗格都会启动一个独立会话，由 imx 自动命名，例如 `shell-1`。拖动边框和角落调整好布局后，可以直接关闭终端。下次运行 `imx ws dev` 就能恢复布局和焦点，重新连接仍在运行的会话。
+在外层终端运行 `imx ws dev`，底部边框正中会显示 `[dev]`。新工作区和 **Alt+D**、**Alt+Shift+D** 分出的窗格都启动普通 shell。它们不会出现在 `imx ls` 中。在同一界面切换工作区时，普通 shell 和其中的程序会继续运行。
+
+要让程序在离开工作区或断开 SSH 后继续运行，先在对应窗格执行 `imx attach api`，再启动程序。下次运行 `imx ws dev` 时，imx 会恢复布局和焦点，重新连接仍在运行的会话，并在其余普通窗格启动新的 shell。
 
 ```bash
 imx ws            # 列出已保存的工作区
 imx ws dev        # 打开或返回 dev
-imx ws leave      # 离开 dev，保留全部会话
+imx ws leave      # 离开工作区，结束本地 shell，保留命名会话
 ```
 
-按 **Alt+S** 打开工作区选择器，再按 **Tab** 可以选择已有会话，直接添加到新窗格。其他终端同时进入同一工作区时默认只读。在选择器中选中工作区并按 **t** 可接管，原编辑客户端会离开该工作区。
+按 **Alt+S** 打开工作区选择器，再按 **Tab** 可以选择已有会话，直接添加到新窗格。其他终端同时进入同一工作区时默认只读，普通窗格显示 `Local shell`。在选择器中选中工作区并按 **t** 可接管，原编辑客户端会离开该工作区，接管端会启动新的普通 shell。
 
 同一会话可以出现在多个工作区。**Alt+W** 默认需要确认，确认后会终止可写会话，影响所有连接。仅分离当前连接请用 **`Alt+\`**。
 
@@ -282,7 +284,7 @@ imx reload
 - **`panes.move_source_color`**、**`panes.move_target_color`** 和 **`panes.move_blocked_color`** 分别设置拖动角落时原窗格、目标预览和空间不足提示的颜色，格式均为 `"#RRGGBB"`。提示文字会根据背景颜色自动选择黑色或白色。
 - **`panes.move_preview_opacity`** 设置目标颜色与原有背景混合时的不透明度，接受 `0` 至 `100` 的整数，默认值为 `25`。设为 `0` 时仅显示边框和提示，设为 `100` 时高亮区域的背景完全使用目标颜色。
 - **`panes.horizontal_gap` / `panes.vertical_gap`**：分别设置相邻窗格边框之间的空白列数、空白行数。默认均为 `0`，接受 `0` 至 `255` 的整数。
-- **`keybindings.split_right`**、**`keybindings.split_down`** 分别将当前窗格左右分屏、上下分屏，默认使用 Alt+D、Alt+Shift+D。macOS 使用 Option 键。新窗格继承当前目录，在工作区内启动命名会话，普通模式下启动普通 shell。
+- **`keybindings.split_right`**、**`keybindings.split_down`** 分别将当前窗格左右分屏、上下分屏，默认使用 Alt+D、Alt+Shift+D。macOS 使用 Option 键。新窗格继承当前目录并启动普通 shell。
 - **`panes.confirm_session_close`** 控制关闭窗格并终止可写会话时的确认提示。按下 **Enter** 确认，默认值为 `true`。
 - **`keybindings.close_pane`**：关闭当前聚焦的窗格，默认使用 Alt+W。关闭只读连接会保留会话。
 - **`keybindings.zoom_pane`**：临时放大当前窗格，再次使用恢复原有布局，默认 Alt+Z。

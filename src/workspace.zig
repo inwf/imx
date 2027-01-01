@@ -43,10 +43,17 @@ const Resize = enum { grow, shrink };
 const MouseMode = @FieldType(vt.input.MouseEncodeOptions, "event");
 
 pub const Start = union(enum) {
-    shell,
+    shell: enum { plain, workspace },
     initial: []const u8,
-    managed: struct { mode: protocol.WorkspaceAttach.Mode, target: []const u8 = "" },
+    managed: Managed,
     inactive,
+
+    pub const Managed = struct {
+        mode: protocol.WorkspaceAttach.Mode,
+        target: []const u8,
+        name: []const u8,
+        read_only: bool = false,
+    };
 };
 
 // 不保留解析缓冲区中的切片。分离、退出或重命名时，旧连接的状态随时会释放。
@@ -150,6 +157,8 @@ pub const Pane = struct {
         defer environment.deinit();
         _ = environment.swapRemove("IMX_SESSION");
         _ = environment.swapRemove(@import("session_identity.zig").variable);
+        _ = environment.swapRemove(context.binding_variable);
+        if (start == .shell and start.shell == .workspace) try environment.put(context.binding_variable, "1");
         try environment.put(context.variable, self.address);
         try environment.put(context.readonly_variable, "1");
         try environment.put(context.workspace_variable, app.reload_listener.address);
@@ -168,7 +177,7 @@ pub const Pane = struct {
         const executable = try allocator.dupeSentinel(u8, if (start == .shell) shell else app.executable, 0);
         defer allocator.free(executable);
         // 按 ID 连接已有会话时，程序的工作目录由后台保留。连接进程无需进入原启动目录。
-        const reconnect = start == .managed and start.managed.mode.byId();
+        const reconnect = start == .managed;
         const cwd = try allocator.dupeSentinel(u8, if (reconnect) "/" else self.cwd, 0);
         defer allocator.free(cwd);
         const name = try allocator.dupeSentinel(u8, switch (start) {
@@ -374,7 +383,7 @@ pub const App = struct {
     reload_listener: *reload.Listener,
     configuration_packet: ?[]u8 = null,
     store: ?*persistence.Store = null,
-    plain: ?switching.Plain = null,
+    parked: std.ArrayList(switching.Parked) = .empty,
     workspace_options: settings.Workspace,
     picker: ?view.Picker = null,
     save_at: ?i64 = null,
@@ -403,13 +412,6 @@ pub const App = struct {
         if (until == debounce_save) {
             self.save_at = now + 40;
         } else if (now >= until) {
-            for (self.panes.items) |pane| {
-                if (pane.inactive == null and pane.binding.id == null) {
-                    // 首次连接的身份由后台确认。收到身份时会重新安排保存。
-                    self.save_at = null;
-                    return;
-                }
-            }
             switching.save(self) catch |err| {
                 self.save_at = null;
                 try self.workspaceError(err);
@@ -423,6 +425,10 @@ pub const App = struct {
         return self.message(try std.fmt.bufPrint(&buffer, "Workspace: {s}", .{@errorName(err)}));
     }
 
+    fn paneGroup(self: *App, index: usize) []*Pane {
+        return if (index == 0) self.panes.items else self.parked.items[index - 1].panes.items;
+    }
+
     pub fn reloadConfiguration(self: *App) !void {
         var diagnostics: std.Io.Writer.Allocating = .init(self.allocator);
         defer diagnostics.deinit();
@@ -432,8 +438,7 @@ pub const App = struct {
             return self.reload_listener.respond(self.allocator, diagnostics.written());
         };
         defer preferences.deinit(self.allocator);
-        const groups = [_][]const *Pane{ self.panes.items, if (self.plain) |plain| plain.panes.items else &.{} };
-        for (groups) |panes| for (panes) |pane| if (pane.attached) |state| {
+        for (0..self.parked.items.len + 1) |i| for (self.paneGroup(i)) |pane| if (pane.attached) |state| {
             if (!state.value.reloadable) return self.reload_listener.respond(self.allocator, "imx: ReloadUnsupportedByClient\n");
         };
         const gaps = [2]u16{ preferences.horizontal_gap, preferences.vertical_gap };
@@ -455,7 +460,7 @@ pub const App = struct {
         self.focused_border_color = .{ .rgb = .{ rgb.r, rgb.g, rgb.b } };
         self.move_preview = preferences.move_preview;
         self.workspace_options = preferences.workspace;
-        for (groups) |panes| for (panes) |pane| if (pane.attached) |*state| {
+        for (0..self.parked.items.len + 1) |i| for (self.paneGroup(i)) |pane| if (pane.attached) |*state| {
             state.value.detach = preferences.keybindings.detach;
             pane.options_pending = true;
         };
@@ -487,7 +492,7 @@ pub const App = struct {
     }
 
     pub fn newShell(self: *App) Start {
-        return if (self.store != null) .{ .managed = .{ .mode = .new } } else .shell;
+        return .{ .shell = if (self.store != null) .workspace else .plain };
     }
 
     fn create(self: *App, cwd: []const u8, size: sys.Size, start: Start, request: ?DirectoryRequest) !*Pane {
@@ -514,6 +519,11 @@ pub const App = struct {
             pane.term.deinit(self.allocator);
         }
         enableEffects(pane);
+        // 恢复和选择器都已确认目标 ID。连接尚未完成或启动失败时也要保存原会话。
+        if (start == .managed) {
+            const target = start.managed;
+            try pane.binding.set(target.name, target.target, target.read_only);
+        }
         if (request == null and start != .inactive) try pane.spawn(start, try sys.monotonicMilliseconds() + 2000);
         pane.directory_request = request;
         self.next_id += 1;
@@ -691,7 +701,7 @@ pub const App = struct {
         const pane = self.panes.items[index];
         const status = pane.exit_status.?;
         std.debug.assert(pane.pty_eof and pane.closing == null);
-        if (pane.close_requested) {
+        if (pane.close_requested or (self.store != null and !pane.managed)) {
             try self.remove(index);
             return self.panes.items.len != 0;
         }
@@ -719,7 +729,7 @@ pub const App = struct {
         pane.control = null;
         pane.options_pending = false;
         pane.detaching = false;
-        pane.spawn(.shell, try sys.monotonicMilliseconds() + 2000) catch |err| {
+        pane.spawn(self.newShell(), try sys.monotonicMilliseconds() + 2000) catch |err| {
             if (err == error.OutOfMemory) return err;
             try self.remove(index);
             try self.splitFailure(err);
@@ -780,7 +790,7 @@ pub const App = struct {
         self.repaint = true;
     }
 
-    pub fn split(self: *App, axis: Axis, existing: ?*const [32]u8) !void {
+    pub fn split(self: *App, axis: Axis, existing: ?Start.Managed) !void {
         if (self.readOnly()) return self.message("Read-only workspace. Use the workspace picker to take over.");
         const selected = self.focused;
         if (selected.directory_request != null or selected.starting != null) return self.message("This pane is still starting.");
@@ -800,7 +810,7 @@ pub const App = struct {
             self.allocator.free(selected.cwd);
             selected.cwd = path;
         };
-        const start: Start = if (existing) |id| .{ .managed = .{ .mode = .restore, .target = id } } else self.newShell();
+        const start: Start = if (existing) |target| .{ .managed = target } else self.newShell();
         const pane = self.create(selected.cwd, .{ .cols = rect.width - 2, .rows = rect.height - 2 }, start, request) catch |err| return self.splitFailure(err);
         request = null;
         pane.directory_source = selected.id;
@@ -809,6 +819,7 @@ pub const App = struct {
         try self.geometry.split(self.allocator, index, axis);
         try self.arrange();
         try self.focus(pane);
+        self.scheduleSave();
     }
 
     fn splitFailure(self: *App, err: anyerror) !void {
@@ -861,8 +872,13 @@ pub const App = struct {
         for (self.panes.items, 0..) |pane, index| {
             if (!self.visible(pane)) continue;
             var title_buffer: [128]u8 = undefined;
-            const name = if (pane.inactive != null) pane.binding.session() else if (pane.attached) |state| state.value.session else if (pane.directory_request != null or pane.starting != null or pane.managed) "starting" else "shell";
-            const title = try std.fmt.bufPrint(&title_buffer, " {d}: {s}{s}{s} ", .{ pane.number, name, if (self.zoomed) " [zoom]" else "", if (pane.managed and pane.attached != null and pane.attached.?.value.read_only) " [read]" else "" });
+            const name = if (pane.inactive) |reason|
+                if (reason == .local_shell) "shell" else pane.binding.session()
+            else if (pane.attached) |state|
+                state.value.session
+            else if (pane.directory_request != null or pane.starting != null or pane.managed) "starting" else "shell";
+            const read = self.readOnly() or (self.store != null and pane.attached != null and pane.attached.?.value.read_only);
+            const title = try std.fmt.bufPrint(&title_buffer, " {d}: {s}{s}{s} ", .{ pane.number, name, if (self.zoomed) " [zoom]" else "", if (read) " [read]" else "" });
             if (pane.hold_until == null and pane.render_pending) {
                 try pane.state.update(self.allocator, &pane.term);
                 pane.render_pending = false;
@@ -1054,13 +1070,17 @@ pub const App = struct {
                 .workspace_previous, .workspace_next => return switching.cycle(self, action == .workspace_next) catch |err| self.workspaceError(err),
                 else => {},
             };
+            if (self.store != null and self.panes.items.len == 1 and self.focused.attached == null and
+                (self.focused.inactive != null or !self.focused.managed))
+            {
+                if (result.event) |event| if (event == .key_press and self.keys.bindings.detach.matches(event.key_press, result.bytes)) {
+                    self.leaving = true;
+                    return;
+                };
+            }
             if (self.focused.inactive != null and result.action == null) {
                 const event = result.event orelse return;
                 if (event == .key_press) {
-                    if (self.keys.bindings.detach.matches(event.key_press, result.bytes) and self.panes.items.len == 1) {
-                        self.leaving = true;
-                        return;
-                    }
                     return switching.inactiveInput(self, event.key_press) catch |err| self.workspaceError(err);
                 }
                 if (event != .mouse) return;
@@ -1514,7 +1534,8 @@ fn runInterface(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
         if (app.confirmation) |*confirmation| confirmation.request.deinit(allocator);
         if (app.status) |text| allocator.free(text);
         if (app.configuration_packet) |packet| allocator.free(packet);
-        if (app.plain) |*plain| plain.deinit(allocator);
+        for (app.parked.items) |*group| group.deinit(allocator);
+        app.parked.deinit(allocator);
         if (app.picker) |*picker| picker.deinit();
         if (app.store) |store| store.deinit();
         for (app.retiring.items) |pane| pane.deinit();
@@ -1537,7 +1558,7 @@ fn runInterface(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
         const cwd = try std.process.currentPathAlloc(io, allocator);
         defer allocator.free(cwd);
         const canvas = app.geometry.canvas();
-        app.focused = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, if (session) |value| .{ .initial = value } else .shell, null);
+        app.focused = try app.create(cwd, .{ .cols = canvas.width - 2, .rows = canvas.height - 2 }, if (session) |value| .{ .initial = value } else app.newShell(), null);
     }
     const raw = try sys.RawTerminal.enter(app.termios);
     defer raw.restore();
@@ -1570,8 +1591,9 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
     });
     fds[0..WorkspaceFds.len].* = shared.values;
     var deadline: sys.Deadline = .{};
-    if (app.plain) |plain| {
-        for (plain.panes.items, app.panes.items.len..) |pane, i| {
+    var parked_index = app.panes.items.len;
+    for (app.parked.items) |group| {
+        for (group.panes.items, parked_index..) |pane, i| {
             const events = PaneFds.init(.{
                 .pty = if (pane.pty_eof) sys.inactive else sys.pollFd(pane.fd, true, pane.input.pending().len != 0),
                 .listener = sys.pollFd(pane.listener, true, false),
@@ -1582,6 +1604,7 @@ fn preparePoll(app: *App, signals: c_int, fds: []c.struct_pollfd) sys.Deadline {
             });
             paneFds(fds, i).* = events.values;
         }
+        parked_index += group.panes.items.len;
     }
     const end = fds.len - if (app.picker) |*picker| picker.pollCount() else 0;
     if (app.picker) |*picker| picker.preparePoll(fds[end..], &deadline);
@@ -1648,8 +1671,8 @@ fn processSignals(app: *App, signals: c_int) !bool {
                     if (pane.pid != pid) continue;
                     try pane.childExited(status);
                     break;
-                } else if (app.plain) |plain| {
-                    for (plain.panes.items) |pane| {
+                } else for (app.parked.items) |group| {
+                    for (group.panes.items) |pane| {
                         if (pane.pid == pid) try pane.childExited(status);
                     }
                 }
@@ -1688,6 +1711,8 @@ fn processControl(pane: *Pane, events: PaneFds) !void {
         }
         if (pane.control) |previous| sys.close(previous);
         app.cancelConfirmation(pane);
+        // shell 在 attach 前写入的命令不属于新连接，退出时只等它自己的输入排空。
+        if (!pane.managed) pane.written = 0;
         pane.control = fd;
         pane.options_pending = false;
         return;
@@ -1702,16 +1727,22 @@ fn processControl(pane: *Pane, events: PaneFds) !void {
                 sys.close(pane.control.?);
                 pane.control = null;
                 pane.options_pending = false;
-                if (!pane.managed) pane.detaching = false;
+                if (!pane.managed) {
+                    pane.detaching = false;
+                    if (pane.binding.id != null) {
+                        pane.binding = .{};
+                        try switching.bindingChanged(pane);
+                    }
+                }
             } else {
                 pane.attached = try std.json.parseFromSlice(context.State, allocator, buffer[0..n], .{ .allocate = .alloc_always });
-                if (pane.managed) {
+                if (pane.managed or pane.attached.?.value.session_id != null) {
                     const state = pane.attached.?.value;
                     const id = state.session_id orelse return error.InvalidSessionIdentity;
                     const changed = pane.binding.id == null or !std.mem.eql(u8, &pane.binding.id.?, id) or
                         !std.mem.eql(u8, pane.binding.session(), state.session) or pane.binding.read_only != state.requested_read_only;
                     try pane.binding.set(state.session, id, state.requested_read_only);
-                    if (changed) app.scheduleSave();
+                    if (changed) try switching.bindingChanged(pane);
                 }
                 if (app.configuration_packet != null and pane.attached.?.value.reloadable) {
                     pane.attached.?.value.detach = app.keys.bindings.detach;
@@ -1799,7 +1830,7 @@ fn loop(app: *App, signals: c_int) !switching.Exit {
         const before = try sys.monotonicMilliseconds();
         _ = try listener.poll(allocator, 0, 0, before);
         if ((app.leaving and listener.request == null) or app.panes.items.len == 0) {
-            if (app.plain == null) return .normal;
+            if (!switching.hasOuter(app)) return .normal;
             try switching.restorePlain(app);
             continue;
         }
@@ -1807,7 +1838,7 @@ fn loop(app: *App, signals: c_int) !switching.Exit {
         for (app.panes.items, 0..) |pane, index| {
             if (pane.pty_eof and pane.exit_status != null and pane.closing == null) {
                 if (!try app.finishPane(index)) {
-                    if (app.plain == null) return .normal;
+                    if (!switching.hasOuter(app)) return .normal;
                     try switching.restorePlain(app);
                 }
                 continue :event_loop;
@@ -1823,7 +1854,8 @@ fn loop(app: *App, signals: c_int) !switching.Exit {
             try app.draw();
             try app.output.flush(1, false);
         }
-        const total = app.panes.items.len + if (app.plain) |plain| plain.panes.items.len else 0;
+        var total = app.panes.items.len;
+        for (app.parked.items) |group| total += group.panes.items.len;
         const retiring_offset = WorkspaceFds.len + total * PaneFds.len;
         const preview_offset = retiring_offset + app.retiring.items.len * 2;
         const previews = if (app.picker) |*picker| picker.pollCount() else 0;
@@ -1849,12 +1881,14 @@ fn loop(app: *App, signals: c_int) !switching.Exit {
             const group: PaneFds = .{ .values = paneFds(fds.items, index).* };
             if (try processPane(app, index, group, now) == .removed) continue :event_loop;
         }
-        if (app.plain) |plain| {
-            for (plain.panes.items, app.panes.items.len..) |pane, index| {
+        var parked_index = app.panes.items.len;
+        for (app.parked.items) |parked| {
+            for (parked.panes.items, parked_index..) |pane, index| {
                 const group: PaneFds = .{ .values = paneFds(fds.items, index).* };
                 try processControl(pane, group);
                 try processPty(pane, group.get(.pty).revents);
             }
+            parked_index += parked.panes.items.len;
         }
         // 快捷键可能创建窗格。处理完这一轮所有描述符后再允许布局变化。
         const input = events.get(.input);

@@ -89,6 +89,7 @@ pub const Tile = struct {
     rect: render.Rect,
     title: []const u8,
     focused: bool,
+    local_shell: bool,
     source: ?*Source = null,
 
     pub fn connect(self: *Tile, allocator: std.mem.Allocator, io: std.Io, root: *const config.Config, expected_id: ?[]const u8) void {
@@ -123,7 +124,7 @@ pub const Tile = struct {
             return render.draw(source.allocator, &source.cache, screen, &source.term, &source.state, self.rect, .{ 0, 0 }, self.focused, false, color, self.title, true);
         };
         render.drawBorder(screen, self.rect, .{ 0, 0 }, self.focused, false, color, self.title);
-        const message = if (self.source == null) "Unavailable" else "Loading...";
+        const message = if (self.local_shell) "Local shell" else if (self.source == null) "Unavailable" else "Loading...";
         if (self.rect.width >= message.len + 2) {
             for (message, 0..) |_, i| screen.writeCell(@intCast(self.rect.x + 1 + i), self.rect.y + 1, .{
                 .char = .{ .grapheme = message[i..][0..1] },

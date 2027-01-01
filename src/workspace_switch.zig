@@ -12,22 +12,39 @@ const sys = @import("sys.zig");
 const c = sys.c;
 const vaxis = @import("vaxis");
 
-// 从普通分屏进入命名工作区时保留原有的 PTY。返回时使用当前终端尺寸投影原布局。
-pub const Plain = struct {
+// 普通 shell 的 PTY 只属于本界面。原始分屏保留完整布局，命名工作区按窗格编号复用
+// 本地 shell，并持有原编辑锁，防止后台的布局被删除或同名替换。
+pub const Parked = struct {
     panes: std.ArrayList(*Pane),
-    geometry: layout.Layout,
-    focused: *Pane,
-    zoomed: bool,
+    owner: union(enum) {
+        outer: struct { geometry: layout.Layout, focused: *Pane, zoomed: bool },
+        workspace: *persistence.Store,
+    },
 
-    pub fn deinit(self: *Plain, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Parked, allocator: std.mem.Allocator) void {
         for (self.panes.items) |pane| pane.deinit();
         self.panes.deinit(allocator);
-        self.geometry.deinit(allocator);
+        switch (self.owner) {
+            .outer => |*outer| outer.geometry.deinit(allocator),
+            .workspace => |store| store.deinit(),
+        }
     }
 };
 
+fn background(app: *App, name: []const u8) ?usize {
+    for (app.parked.items, 0..) |group, i| {
+        if (group.owner == .workspace and std.mem.eql(u8, group.owner.workspace.name, name)) return i;
+    }
+    return null;
+}
+
+pub fn hasOuter(app: *App) bool {
+    return app.parked.items.len > 0 and app.parked.items[0].owner == .outer;
+}
+
 pub fn restorePlain(app: *App) !void {
-    const parked = app.plain.?;
+    const parked = app.parked.items[0];
+    const outer = parked.owner.outer;
     const gap = app.geometry.gap;
     try app.retiring.ensureUnusedCapacity(app.allocator, app.panes.items.len);
     app.cancelResize();
@@ -39,7 +56,8 @@ pub fn restorePlain(app: *App) !void {
     app.geometry.deinit(app.allocator);
     app.store.?.deinit();
     app.store = null;
-    app.plain = null;
+    for (app.parked.items[1..]) |*group| group.deinit(app.allocator);
+    app.parked.clearRetainingCapacity();
     app.keys.named_workspace = false;
     app.save_at = null;
     app.leaving = false;
@@ -47,12 +65,31 @@ pub fn restorePlain(app: *App) !void {
     app.resize_drag = null;
     app.selection_drag = null;
     app.panes = parked.panes;
-    app.geometry = parked.geometry;
-    app.focused = parked.focused;
-    app.zoomed = parked.zoomed;
+    app.geometry = outer.geometry;
+    app.focused = outer.focused;
+    app.zoomed = outer.zoomed;
     for (app.panes.items) |pane| pane.parked = false;
     app.geometry.fit(app.size, gap) catch try app.geometry.fit(app.size, app.geometry.gap);
     try app.arrange();
+}
+
+fn paneRecord(pane: *const Pane) persistence.Pane {
+    return .{
+        .number = pane.number,
+        .session = pane.binding.session(),
+        .session_id = if (pane.binding.id) |*id| id else null,
+        .read_only = pane.binding.read_only,
+    };
+}
+
+pub fn bindingChanged(pane: *Pane) !void {
+    const app = pane.app;
+    if (!pane.parked) return app.scheduleSave();
+    for (app.parked.items) |group| {
+        if (group.owner != .workspace or !contains(group.panes.items, pane)) continue;
+        group.owner.workspace.updatePane(paneRecord(pane)) catch |err| try app.workspaceError(err);
+        return;
+    }
 }
 
 pub fn save(app: *App) !void {
@@ -60,9 +97,7 @@ pub fn save(app: *App) !void {
     if (store.read_only or app.save_at == null) return;
     const panes = try app.allocator.alloc(persistence.Pane, app.panes.items.len);
     defer app.allocator.free(panes);
-    for (app.panes.items, panes) |pane, *record| {
-        record.* = .{ .number = pane.number, .session = pane.binding.session(), .session_id = if (pane.binding.id) |*id| id else null, .read_only = pane.binding.read_only };
-    }
+    for (app.panes.items, panes) |pane, *record| record.* = paneRecord(pane);
     try store.save(&app.geometry, if (panes.len == 0) 0 else app.focused.number, panes);
     app.save_at = null;
 }
@@ -76,8 +111,7 @@ pub fn flush(app: *App) !void {
 fn ready(app: *App) !void {
     if (app.confirmation != null or app.keys.pasting) return error.WorkspaceBusy;
     for (app.panes.items) |pane| {
-        if (pane.close_requested or pane.closing != null or pane.directory_request != null or pane.starting != null or
-            (pane.managed and pane.attached == null and pane.inactive == null and pane.binding.id == null)) return error.WorkspaceBusy;
+        if (pane.close_requested or pane.closing != null or pane.directory_request != null or pane.starting != null) return error.WorkspaceBusy;
     }
     app.cancelResize();
     try app.finishReflow();
@@ -107,23 +141,24 @@ fn openLayout(app: *App, name: []const u8, force: bool, mode: enum { create_or_o
     const same = if (current) |store| std.mem.eql(u8, name, store.name) else false;
     if (same and !force) return;
     try ready(app);
-    const store = if (same) current.? else switch (mode) {
+    const cached = background(app, name);
+    const store = if (same) current.? else if (cached) |i| app.parked.items[i].owner.workspace else switch (mode) {
         .create_or_open => try persistence.open(app.allocator, app.io, name),
         .existing => try persistence.openExisting(app.allocator, app.io, name),
     };
     var adopted = false;
-    errdefer if (!adopted and !same) store.deinit();
+    errdefer if (!adopted and !same and cached == null) store.deinit();
     const upgrading = same and force and store.read_only;
     if (force) try editor(app, store);
     errdefer if (!adopted and upgrading) store.downgrade() catch {};
     const loaded = try store.load(app.allocator);
     defer if (loaded) |parsed| parsed.deinit();
     const snapshot = if (loaded) |parsed| parsed.value else null;
-    try restore(app, store, snapshot, force, &adopted);
+    try restore(app, store, snapshot, cached, force, &adopted);
 }
 
 // 先构建目标布局，期间原有窗格和存档保持有效。只有目标可用时才移交复用的连接。
-fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot, force: bool, adopted: *bool) !void {
+fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot, cached: ?usize, force: bool, adopted: *bool) !void {
     const allocator = app.allocator;
     const gap = app.geometry.gap;
     var geometry = if (snapshot) |s| try s.layout(allocator, app.size, gap) else try layout.Layout.init(allocator, app.size, gap);
@@ -131,18 +166,41 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
     const records: []const persistence.Pane = if (snapshot) |s| s.panes else &.{};
     const count = @max(records.len, 1);
     const selected = if (snapshot) |s| s.focus else 0;
+    try app.parked.ensureUnusedCapacity(allocator, 1);
+    try app.retiring.ensureUnusedCapacity(allocator, app.panes.items.len);
+    const returning: []const *Pane = if (cached) |i| app.parked.items[i].panes.items else &.{};
+    const locals = if (app.store == store) app.panes.items else returning;
     var panes: std.ArrayList(*Pane) = .empty;
     try panes.ensureTotalCapacity(allocator, count);
     errdefer if (!adopted.*) {
-        for (panes.items) |pane| if (std.mem.indexOfScalar(*Pane, app.panes.items, pane) == null) pane.deinit();
+        for (panes.items) |pane| {
+            if (!contains(app.panes.items, pane) and !contains(returning, pane)) pane.deinit();
+        }
         panes.deinit(allocator);
     };
-    try app.retiring.ensureUnusedCapacity(allocator, app.panes.items.len);
+    var keep: std.ArrayList(*Pane) = .empty;
+    defer keep.deinit(allocator);
+    if (app.store != null and app.store != store and !app.readOnly()) {
+        for (app.panes.items) |pane| {
+            if (liveShell(pane) and pane.attached == null and pane.binding.id == null) try keep.append(allocator, pane);
+        }
+    }
     var path: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (records.len == 0) try invocationDirectory(app, &path) else ".";
-    for (0..count) |i| {
+    const cwd = try invocationDirectory(app, &path);
+    restore_pane: for (0..count) |i| {
         const record: persistence.Pane = if (records.len != 0) records[i] else .{ .number = 0 };
         const observe = store.read_only or record.read_only;
+        if (!store.read_only) {
+            for (locals) |pane| {
+                if (pane.number != record.number or !liveShell(pane) or contains(panes.items, pane)) continue;
+                // 切到后台后才完成的 attach 仍属于原 PTY，分离后应回到同一个 shell。
+                if (record.session_id) |id| {
+                    if (!std.mem.eql(u8, id, &(pane.binding.id orelse continue))) continue;
+                } else if (pane.binding.id != null) continue;
+                panes.appendAssumeCapacity(pane);
+                continue :restore_pane;
+            }
+        }
         if (record.session_id) |id| {
             if (reusable(app, panes.items, id, observe, force)) |pane| {
                 panes.appendAssumeCapacity(pane);
@@ -152,12 +210,16 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
         const rect = geometry.rect(i);
         const size: sys.Size = .{ .cols = rect.width - 2, .rows = rect.height - 2 };
         const start: Start = if (record.session_id) |id|
-            .{ .managed = .{ .mode = if (observe) .read else if (force) .takeover else .restore, .target = id } }
-        else if (records.len == 0 and !store.read_only) .{ .managed = .{ .mode = .new } } else .inactive;
+            .{ .managed = .{
+                .mode = if (observe) .read else if (force) .takeover else .restore,
+                .target = id,
+                .name = record.session,
+                .read_only = record.read_only,
+            } }
+        else if (store.read_only) .inactive else .{ .shell = .workspace };
         const pane = try app.allocatePane(cwd, size, start, null);
         panes.appendAssumeCapacity(pane);
-        if (start == .inactive) pane.inactive = .ended;
-        try pane.binding.set(record.session, record.session_id, record.read_only);
+        if (start == .inactive) pane.inactive = .local_shell;
     }
     app.cancelSelection();
     app.mouse_pane = null;
@@ -168,27 +230,45 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
     app.offset = .{ 0, 0 };
     if (app.status) |message| app.allocator.free(message);
     app.status = null;
+    if (cached) |i| {
+        var group = app.parked.swapRemove(i);
+        for (group.panes.items) |pane| if (!contains(panes.items, pane)) pane.deinit();
+        group.panes.deinit(allocator);
+    }
     if (app.store == null and app.panes.items.len != 0) {
         for (app.panes.items) |old| old.parked = true;
-        app.plain = .{ .panes = app.panes, .geometry = app.geometry, .focused = app.focused, .zoomed = previous_zoom };
+        app.parked.appendAssumeCapacity(.{ .panes = app.panes, .owner = .{ .outer = .{
+            .geometry = app.geometry,
+            .focused = app.focused,
+            .zoomed = previous_zoom,
+        } } });
     } else {
         for (app.panes.items) |old| {
-            if (std.mem.indexOfScalar(*Pane, panes.items, old) == null) retire(app, old);
+            if (contains(keep.items, old)) old.parked = true else if (!contains(panes.items, old)) retire(app, old);
         }
         app.panes.deinit(allocator);
         app.geometry.deinit(allocator);
+        if (app.store) |previous| if (previous != store) {
+            if (keep.items.len == 0) {
+                previous.deinit();
+            } else {
+                previous.stopWriter();
+                app.parked.appendAssumeCapacity(.{ .panes = keep, .owner = .{ .workspace = previous } });
+                keep = .empty;
+            }
+        };
     }
-    if (app.store) |previous| if (previous != store) previous.deinit();
     app.store = store;
     app.geometry = geometry;
     app.panes = panes;
     app.keys.named_workspace = true;
     for (panes.items, 0..) |pane, index| {
+        pane.parked = false;
         if (records.len > 0) pane.number = records[index].number;
         if (pane.number == selected) app.focused = pane;
     }
     adopted.* = true;
-    if (records.len == 0 and store.read_only) app.focused.inactive = .ended;
+    if (records.len == 0) app.scheduleSave();
     try app.arrange();
 }
 
@@ -198,10 +278,18 @@ fn invocationDirectory(app: *App, buffer: []u8) ![]const u8 {
     return sys.processDirectory(app.io, peer.pid, buffer) catch ".";
 }
 
+fn contains(panes: []const *Pane, pane: *Pane) bool {
+    return std.mem.indexOfScalar(*Pane, panes, pane) != null;
+}
+
+fn liveShell(pane: *Pane) bool {
+    return !pane.managed and pane.inactive == null and pane.pid != 0 and !pane.pty_eof;
+}
+
 fn reusable(app: *const App, claimed: []const *Pane, id: []const u8, observe: bool, force: bool) ?*Pane {
     for (app.panes.items) |pane| {
         const state = (pane.attached orelse continue).value;
-        if (!pane.managed or pane.detaching or pane.pty_eof) continue;
+        if (app.store == null or pane.detaching or pane.pty_eof) continue;
         if (state.read_only != observe or state.requested_read_only != observe or (force and state.read_only)) continue;
         if (!std.mem.eql(u8, state.session_id orelse continue, id)) continue;
         if (std.mem.indexOfScalar(*Pane, claimed, pane) == null) return pane;
@@ -210,7 +298,7 @@ fn reusable(app: *const App, claimed: []const *Pane, id: []const u8, observe: bo
 }
 
 fn retire(app: *App, pane: *Pane) void {
-    if (pane.control == null or pane.pty_eof or pane.pid == 0) return pane.deinit();
+    if (pane.control == null or pane.pty_eof or pane.pid == 0 or (!pane.managed and pane.binding.id == null)) return pane.deinit();
     app.retiring.appendAssumeCapacity(pane);
 }
 
@@ -318,7 +406,6 @@ pub fn finishManaged(app: *App, pane: *Pane, status: c_int) !bool {
     pane.exit_status = null;
     pane.inactive = if (alive) (if (status == 0) .detached else .unavailable) else .ended;
     pane.detaching = false;
-    if (pane.binding.id == null) app.scheduleSave();
     app.dirty = true;
     app.repaint = true;
     return true;
@@ -329,7 +416,8 @@ fn restart(app: *App, start: Start) !void {
     const pane = try app.allocatePane(".", .{ .cols = old.rect.width - 2, .rows = old.rect.height - 2 }, start, null);
     pane.number = old.number;
     pane.rect = old.rect;
-    pane.binding = old.binding;
+    if (start != .managed or old.binding.id == null or !std.mem.eql(u8, &old.binding.id.?, start.managed.target))
+        app.scheduleSave();
     app.cancelSelection();
     app.mouse_pane = null;
     app.panes.items[app.focusedIndex()] = pane;
@@ -343,9 +431,9 @@ pub fn inactiveInput(app: *App, key: vaxis.Key) !void {
     const pane = app.focused;
     const reason = pane.inactive.?;
     const enter = key.matchExact(vaxis.Key.enter, .{}) or key.matchExact(vaxis.Key.kp_enter, .{});
-    if (enter and reason != .ended) {
+    if (enter and (reason == .detached or reason == .unavailable)) {
         const mode: @import("protocol.zig").WorkspaceAttach.Mode = if (app.readOnly() or pane.binding.read_only) .read else .restore;
-        if (pane.binding.id) |*id| try restart(app, .{ .managed = .{ .mode = mode, .target = id } });
+        if (pane.binding.id) |*id| try restart(app, .{ .managed = .{ .mode = mode, .target = id, .name = pane.binding.session(), .read_only = pane.binding.read_only } });
         return;
     }
     if (app.readOnly()) return;
@@ -391,8 +479,9 @@ pub fn pick(app: *App, event: vaxis.Event) !void {
     const id = &chosen.sessions[chosen.selected].id;
     const live = try identity.resolveLive(app.allocator, id);
     defer app.allocator.free(live);
-    if (app.focused.inactive != null) return restart(app, .{ .managed = .{ .mode = .restore, .target = id } });
-    return app.split(if (action == .down) .down else .right, id);
+    const target: Start.Managed = .{ .mode = .restore, .target = id, .name = live };
+    if (app.focused.inactive != null) return restart(app, .{ .managed = target });
+    return app.split(if (action == .down) .down else .right, target);
 }
 
 pub fn cycle(app: *App, forward: bool) !void {
@@ -421,7 +510,13 @@ fn handleControl(app: *App, message: []const u8) !void {
         try ready(app);
         app.leaving = true;
     } else if (std.mem.startsWith(u8, message, commands.release)) {
-        if (!std.mem.eql(u8, store.name, message[commands.release.len..]) or store.read_only) return error.WorkspaceBusy;
+        const name = message[commands.release.len..];
+        if (background(app, name)) |i| {
+            var group = app.parked.swapRemove(i);
+            group.deinit(app.allocator);
+            return;
+        }
+        if (!std.mem.eql(u8, store.name, name) or store.read_only) return error.WorkspaceBusy;
         try ready(app);
         try store.downgrade();
         app.leaving = true;

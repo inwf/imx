@@ -3,7 +3,7 @@ import signal
 
 import psutil
 
-from test_workspaces import active, leave, spawn_workspace
+from test_workspaces import active, attach, leave, spawn_workspace
 
 
 def sizes(sessions):
@@ -22,9 +22,11 @@ def stamp(child, label):
 def test_picker_streams_selected_layout_and_session_without_attaching_or_resizing(sessions):
     ops = spawn_workspace(sessions, "ops", cols=120, rows=32)
     ops.expect_prompt()
+    attach(ops, "shell-1")
     stamp(ops, "left")
     ops.send("\x1bd")
-    ops.expect_screen("1: shell-2")
+    ops.expect_screen("1: shell ")
+    attach(ops, "shell-2", 1)
     stamp(ops, "right")
     dev = spawn_workspace(sessions)
     dev.expect_prompt()
@@ -62,8 +64,10 @@ def test_picker_streams_selected_layout_and_session_without_attaching_or_resizin
 def test_picker_remains_responsive_when_one_preview_backend_stalls(sessions):
     ops = spawn_workspace(sessions, "ops")
     ops.expect_prompt()
+    attach(ops, "shell-1")
     ops.send("\x1bd")
-    ops.expect_screen("1: shell-2")
+    ops.expect_screen("1: shell ")
+    attach(ops, "shell-2", 1)
     stamp(ops, "responsive")
     leave(ops)
     pid = next(s["PID"] for s in sessions.sessions() if s["NAME"] == "shell-1")
@@ -84,6 +88,7 @@ def test_picker_remains_responsive_when_one_preview_backend_stalls(sessions):
 def test_workspace_preview_rejects_name_reuse_after_listing(sessions):
     ops = spawn_workspace(sessions, "ops")
     ops.expect_prompt()
+    attach(ops, "shell-1")
     stamp(ops, "original")
     leave(ops)
     dev = spawn_workspace(sessions)
@@ -154,6 +159,10 @@ def test_session_picker_keeps_detached_slot_when_selection_ends(sessions):
     dev = spawn_workspace(sessions)
     dev.expect_prompt()
     dev.send("\x1bd")
+    dev.expect_screen("1: shell ")
+    attach(dev, "shell-2", 1)
+    leave(dev)
+    dev = spawn_workspace(sessions)
     dev.expect_screen("1: shell-2")
     dev.send("\x1b\\")
     dev.expect_screen("Detached")

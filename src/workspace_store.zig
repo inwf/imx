@@ -241,14 +241,21 @@ pub const Store = struct {
     retry: ?[]u8 = null,
     failure: ?anyerror = null,
 
-    pub fn deinit(self: *Store) void {
+    // 切换前已提交布局。后台工作区保留编辑锁，下一次保存时再启动写入线程。
+    pub fn stopWriter(self: *Store) void {
         if (self.worker) |worker| {
             self.mutex.lockUncancelable(self.io);
             self.stopping = true;
             self.condition.signal(self.io);
             self.mutex.unlock(self.io);
             worker.join();
+            self.worker = null;
+            self.stopping = false;
         }
+    }
+
+    pub fn deinit(self: *Store) void {
+        self.stopWriter();
         if (self.retry) |bytes| self.allocator.free(bytes);
         sys.close(self.error_fd);
         sys.close(self.lock);
@@ -283,7 +290,7 @@ pub const Store = struct {
         const loaded = try readSnapshot(allocator, self.dir, self.name);
         if (loaded != null or !self.read_only) return loaded;
 
-        // 首个会话可能还在启动。观察者等待首次原子发布，不抢先创建会话，也不定时轮询。
+        // 观察者等待编辑端首次原子写入布局，不启动本地 shell，也不定时轮询。
         const changes = try sys.check(c.inotify_init1(c.IN_NONBLOCK | c.IN_CLOEXEC), "inotify_init1(workspace)");
         defer sys.close(changes);
         var path_buffer: [64]u8 = undefined;
@@ -307,6 +314,26 @@ pub const Store = struct {
         else
             try .capture(self.allocator, geometry);
         defer self.allocator.free(reference.boxes);
+        try self.queueSnapshot(reference, focus, panes);
+    }
+
+    // 本地 shell 里的 attach 可能在切换后才完成。只替换所属窗格，保留原布局的比例和焦点。
+    pub fn updatePane(self: *Store, replacement: Pane) !void {
+        if (self.read_only) return error.WorkspaceReadOnly;
+        const parsed = try self.load(self.allocator) orelse return error.WorkspaceNotFound;
+        defer parsed.deinit();
+        const snapshot = parsed.value;
+        const panes = try self.allocator.dupe(Pane, snapshot.panes);
+        defer self.allocator.free(panes);
+        for (panes) |*pane| {
+            if (pane.number != replacement.number) continue;
+            pane.* = replacement;
+            return self.queueSnapshot(snapshot.geometry, snapshot.focus, panes);
+        }
+        return error.InvalidWorkspace;
+    }
+
+    fn queueSnapshot(self: *Store, reference: layout_engine.Reference, focus: usize, panes: []const Pane) !void {
         const snapshot: Snapshot = .{ .version = current_version, .updated = try sys.timestamp(), .focus = focus, .panes = panes, .geometry = reference };
         try snapshot.validate();
         const bytes = try std.json.Stringify.valueAlloc(self.allocator, snapshot, .{});

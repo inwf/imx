@@ -7,6 +7,8 @@ const keyboard = @import("keyboard.zig");
 pub const variable = "IMX_PANE";
 pub const readonly_variable = "IMX_PANE_READ_ONLY";
 pub const workspace_variable = "IMX_WORKSPACE";
+// 普通分屏同样使用 IMX_WORKSPACE 进行配置重载。只有命名布局需要连接回报稳定 ID。
+pub const binding_variable = "IMX_PANE_BINDING";
 pub const State = struct {
     session: []const u8,
     directory: []const u8,
