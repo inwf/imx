@@ -6,7 +6,7 @@ import stat
 import pexpect
 import pytest
 
-from test_workspaces import active, leave, saved, spawn_workspace, ws_rows
+from test_workspaces import active, attach, leave, saved, spawn_workspace, ws_rows
 
 
 def workspace_files(sessions):
@@ -17,7 +17,8 @@ def test_workspace_uses_private_xdg_state_and_rejects_overwrite(sessions):
     state = sessions.path / "custom state"
     client = spawn_workspace(sessions, state=state)
     client.expect_prompt()
-    active(sessions)
+    attach(client, "original")
+    active(sessions, online=1)
     directory = workspace_files(sessions)
     assert directory == state / "imx/workspaces"
     assert not (sessions.home / ".local/state/imx/workspaces").exists()
@@ -40,7 +41,7 @@ def test_workspace_uses_private_xdg_state_and_rejects_overwrite(sessions):
     assert (directory / "renamed.json").read_bytes() == first
     sessions.run("ws", "rm", "renamed")
     assert [row["NAME"] for row in ws_rows(sessions)] == ["other"]
-    assert len(sessions.sessions()) == 2
+    assert [s["NAME"] for s in sessions.sessions()] == ["original"]
 
 
 def test_xdg_omitted_uses_home_for_saved_workspaces(sessions):
@@ -67,32 +68,33 @@ def test_stale_picker_entry_does_not_recreate_a_workspace(sessions, rename, acti
         sessions.run("ws", "rm", "build")
     client.send(action)
     client.expect_screen("WorkspaceNotFound")
-    client.expect_screen("0: shell-2")
+    client.expect_screen("0: shell ")
     assert not list(workspace_files(sessions).glob("build.*"))
-    assert len(sessions.sessions()) == 2
+    assert sessions.sessions() == []
     if rename:
         client.send("\x1b]")
         client.expect_screen("[renamed]")
-        client.expect_screen("0: shell-1")
+        client.expect_screen("0: shell ")
     leave(client)
 
 
 def test_second_client_waits_for_the_first_committed_layout(sessions):
-    sessions.run("ls")
-    gate = sessions.home / ".local/state/imx/integration.lock"
-    gate.touch(mode=0o600)
-    with gate.open() as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        editor = spawn_workspace(sessions)
-        editor.expect_screen("0: starting")
+    editor = spawn_workspace(sessions)
+    editor.expect_prompt()
+    leave(editor)
+    directory = workspace_files(sessions)
+    snapshot = directory / "dev.json"
+    pending = snapshot.rename(directory / "pending")
+    # 模拟编辑者已注册、首次原子写入尚未完成。普通 shell 不依赖会话的集成锁。
+    with (directory / "dev.lock").open("r+") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX, 1)
         viewer = spawn_workspace(sessions)
         assert viewer.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=0.05) == 1
-        assert not (workspace_files(sessions) / "dev.json").exists()
-    editor.expect_prompt()
-    viewer.expect_screen("[read]")
-    assert len(sessions.sessions()) == 1
-    leave(viewer)
-    leave(editor)
+        pending.rename(snapshot)
+        viewer.expect_screen("Local shell")
+        viewer.expect_screen("[read]")
+        assert sessions.sessions() == []
+        leave(viewer)
 
 
 def test_workspace_locks_disappear_with_each_client(sessions):
@@ -124,13 +126,14 @@ def test_workspace_rejects_an_incompatible_whole_file_lock_without_spinning(sess
         blocked = spawn_workspace(sessions)
         blocked.expect("WorkspaceBusy", timeout=3)
         blocked.expect(pexpect.EOF)
-    assert ws_rows(sessions)[0]["ONLINE"] == "1"
+    assert ws_rows(sessions)[0]["ONLINE"] == "0"
 
 
 @pytest.mark.parametrize("damage", ["truncated", "future", "duplicate", "missing_focus", "geometry", "id", "oversize"])
 def test_invalid_workspace_never_replaces_a_valid_session_or_another_layout(sessions, damage):
     client = spawn_workspace(sessions)
     client.expect_prompt()
+    attach(client, "original")
     leave(client)
     original = saved(sessions)
     path = workspace_files(sessions) / "broken.json"

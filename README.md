@@ -175,7 +175,7 @@ Directories are queried when the session list opens or changes. Selecting a sess
 
 `imx` opens a pane titled `0: shell`. Running `imx` again inside any pane lists sessions, just like `imx ls`. The list includes named sessions only.
 
-Press **Alt+D** to split the focused pane left and right, or **Alt+Shift+D** to split it top and bottom. Alt corresponds to Option on macOS. In a regular interface, each new pane starts a plain shell in the focused pane's current directory. A highlighted border marks the focused pane.
+Press **Alt+D** to split the focused pane left and right, or **Alt+Shift+D** to split it top and bottom. Alt corresponds to Option on macOS. Each new pane starts a plain shell in the focused pane's current directory. A highlighted border marks the focused pane.
 
 Run `imx attach <name>` in a plain shell pane to connect to a session. Its name appears in the title. Detaching returns you to that shell. If you started the interface with `imx attach <name>` and the initial pane is the only pane, detaching returns you to the outer terminal.
 
@@ -219,15 +219,17 @@ In a regular interface, closing the terminal discards the layout and terminates 
 
 ### 5. Keep a layout across connections
 
-Run `imx ws dev` in the outer terminal. The name `[dev]` appears in the center of the bottom border. Split with **Alt+D** or **Alt+Shift+D** as usual. Each pane starts its own session, named automatically (for example, `shell-1`). Resize panes or move them by their corners, then close the terminal. Run `imx ws dev` again to restore the layout, focus and connections to the running sessions.
+Run `imx ws dev` in the outer terminal. The name `[dev]` appears in the center of the bottom border. New workspaces and splits made with **Alt+D** or **Alt+Shift+D** start plain shells. They stay out of `imx ls` and keep running as you switch workspaces in the same interface.
+
+To keep a program running after you leave or disconnect from SSH, run `imx attach api` in its pane before starting the program. When you run `imx ws dev` again, imx restores the layout and focus, reconnects to live sessions and starts fresh shells in the other plain panes.
 
 ```bash
 imx ws            # list saved workspaces
 imx ws dev        # open or return to dev
-imx ws leave      # leave dev and keep its sessions running
+imx ws leave      # leave workspaces, end local shells and keep named sessions running
 ```
 
-**Alt+S** opens the workspace selector. Press **Tab** to choose an existing session for a new pane. A second client opens the same workspace read-only. To take over, select the workspace and press **t**. This disconnects the previous editor. The same session can appear in several layouts. **Alt+W** terminates a writable session everywhere after confirmation by default. Use **`Alt+\`** to detach just the current connection.
+**Alt+S** opens the workspace selector. Press **Tab** to choose an existing session for a new pane. A second client opens the same workspace read-only and sees `Local shell` in plain panes. To take over, select the workspace and press **t**. This disconnects the previous editor and starts fresh local shells. The same session can appear in several layouts. **Alt+W** terminates a writable session everywhere after confirmation by default. Use **`Alt+\`** to detach just the current connection.
 
 Workspace files hold the layout and session references. After a host reboot, the layout remains and the old processes are gone. See [workspaces](docs/usage.md#命名工作区) for sharing, read-only access and recovery.
 
@@ -281,7 +283,7 @@ It reloads all shortcuts, workspace labels and pane settings, including move pre
 - **`panes.move_source_color`**, **`panes.move_target_color`**, and **`panes.move_blocked_color`** set the colors of the original pane, the target preview, and the insufficient space warning during a corner drag. Each accepts a `"#RRGGBB"` string. Labels use black or white text for contrast.
 - **`panes.move_preview_opacity`** controls how much of the target color is blended into the existing background. It accepts an integer from `0` to `100` and defaults to `25`. At `0`, only borders and labels appear. At `100`, the highlighted background uses the solid target color.
 - **`panes.horizontal_gap` / `panes.vertical_gap`** set blank columns / rows between adjacent pane borders. Both default to `0` and accept integers from `0` to `255`.
-- **`keybindings.split_right`**, **`keybindings.split_down`** split the focused pane horizontally across the screen or vertically down it. Defaults are Alt+D and Alt+Shift+D. Use Option on macOS. A new pane inherits the current directory and starts a named session in a workspace or a plain shell otherwise.
+- **`keybindings.split_right`**, **`keybindings.split_down`** split the focused pane horizontally across the screen or vertically down it. Defaults are Alt+D and Alt+Shift+D. Use Option on macOS. A new pane inherits the current directory and starts a plain shell.
 - **`panes.confirm_session_close`** asks for confirmation before closing a pane terminates its writable session. Press **Enter** to confirm. Defaults to `true`.
 - **`keybindings.close_pane`** closes the focused pane. Read-only connections preserve their session. The default is Alt+W.
 - **`keybindings.zoom_pane`** temporarily zooms the focused pane and restores the layout when repeated. The default is Alt+Z.

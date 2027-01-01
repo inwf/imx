@@ -102,6 +102,7 @@ fn attachPayload(allocator: std.mem.Allocator, io: std.Io, name: []const u8) ![]
         if (std.mem.startsWith(u8, entry, protocol.client_marker_prefix)) continue;
         if (std.mem.startsWith(u8, entry, protocol.rename_marker_prefix)) continue;
         if (std.mem.startsWith(u8, entry, protocol.readonly_marker_prefix)) continue;
+        if (std.mem.startsWith(u8, entry, pane_context.binding_variable ++ "=")) continue;
         try payload.appendSlice(allocator, entry);
         try payload.append(allocator, 0);
     }

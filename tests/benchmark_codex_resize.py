@@ -60,8 +60,8 @@ def measure(samples, history, panes, plain, reports, workspace=False, all_sessio
             child.expect_screen("2: shell")
             child.send("\x1b0\x1bD")
             child.expect_screen("3: shell")
-        if all_sessions:
-            for number in range(1, panes):
+        if all_sessions or workspace:
+            for number in range(0 if workspace else 1, panes):
                 child.send(f"\x1b{number}")
                 child.sendline(f"imx attach bench-{number}")
                 child.expect_screen(f"{number}: bench-{number}")
