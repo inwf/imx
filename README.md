@@ -104,10 +104,10 @@ curl -fsSL https://github.com/inwf/imx/releases/latest/download/install.sh | IMX
 "$HOME/apps/imx/bin/imx" -v
 ```
 
-To install a specific release such as `v0.24.2`, include the version in both the download URL and the installer arguments.
+To install a specific release such as `v0.24.3`, include the version in both the download URL and the installer arguments.
 
 ```bash
-curl -fsSL https://github.com/inwf/imx/releases/download/v0.24.2/install.sh | bash -s -- v0.24.2
+curl -fsSL https://github.com/inwf/imx/releases/download/v0.24.3/install.sh | bash -s -- v0.24.3
 ```
 
 The installer places the license and completion files under the same prefix and removes its temporary download and extraction files when it finishes. System installations provide the Fish completion file under both `/usr/local` and `/usr`. With a custom prefix, Bash and Fish find the completion files through `XDG_DATA_DIRS` and Zsh through `fpath`.

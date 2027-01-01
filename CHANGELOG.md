@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.24.3 (2027-01-01)
+
+### Changed
+
+- New workspaces and panes created with **Alt+D** or **Alt+Shift+D** now start plain shells. Splitting a pane no longer adds `shell-*` sessions to `imx ls`.
+- Plain shells and their jobs keep running while you switch workspaces in the same interface. Leaving with `imx ws leave` or disconnecting ends those shells. Reopening restores the layout and focus and starts fresh shells in plain panes.
+
+### Fixed
+
+- After running `imx attach api`, you can switch away, switch back and press `Alt+\` to return to the original shell. Other workspaces that share `api` keep their own session links and cannot inherit that shell.
+- Taking over a workspace leaves jobs in other workspaces running. If the foreground workspace is taken over, the previous editor returns to the most recently used workspace that still has local panes.
+
+### Upgrading
+
+- To keep a program running across disconnects, run `imx attach <name>` in its pane before starting the program. Existing sessions, including `shell-*` sessions created by v0.24.2, remain available and reconnect by ID.
+
 ## 0.24.2 (2027-01-01)
 
 ### Added
