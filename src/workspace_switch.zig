@@ -46,12 +46,11 @@ pub fn restorePlain(app: *App) !void {
     const parked = app.parked.items[0];
     const outer = parked.owner.outer;
     const gap = app.geometry.gap;
-    try app.retiring.ensureUnusedCapacity(app.allocator, app.panes.items.len);
     app.cancelResize();
     try flush(app);
     app.cancelSelection();
     closePicker(app);
-    for (app.panes.items) |pane| retire(app, pane);
+    try retireWorkspaces(app);
     app.panes.deinit(app.allocator);
     app.geometry.deinit(app.allocator);
     app.store.?.deinit();
@@ -132,10 +131,13 @@ fn editor(app: *App, store: *persistence.Store) !void {
 }
 
 pub fn open(app: *App, name: []const u8, force: bool) !void {
-    return openLayout(app, name, force, .create_or_open);
+    return openLayout(app, name, if (force) .takeover else .normal, .create_or_open);
 }
 
-fn openLayout(app: *App, name: []const u8, force: bool, mode: enum { create_or_open, existing }) !void {
+const Transition = enum { normal, takeover, release };
+
+fn openLayout(app: *App, name: []const u8, action: Transition, mode: enum { create_or_open, existing }) !void {
+    const force = action == .takeover;
     try persistence.validateName(name);
     const current = app.store;
     const same = if (current) |store| std.mem.eql(u8, name, store.name) else false;
@@ -154,12 +156,13 @@ fn openLayout(app: *App, name: []const u8, force: bool, mode: enum { create_or_o
     const loaded = try store.load(app.allocator);
     defer if (loaded) |parsed| parsed.deinit();
     const snapshot = if (loaded) |parsed| parsed.value else null;
-    try restore(app, store, snapshot, cached, force, &adopted);
+    try restore(app, store, snapshot, cached, action, &adopted);
 }
 
 // 先构建目标布局，期间原有窗格和存档保持有效。只有目标可用时才移交复用的连接。
-fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot, cached: ?usize, force: bool, adopted: *bool) !void {
+fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot, cached: ?usize, action: Transition, adopted: *bool) !void {
     const allocator = app.allocator;
+    const force = action == .takeover;
     const gap = app.geometry.gap;
     var geometry = if (snapshot) |s| try s.layout(allocator, app.size, gap) else try layout.Layout.init(allocator, app.size, gap);
     errdefer if (!adopted.*) geometry.deinit(allocator);
@@ -180,9 +183,10 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
     };
     var keep: std.ArrayList(*Pane) = .empty;
     defer keep.deinit(allocator);
-    if (app.store != null and app.store != store and !app.readOnly()) {
+    if (action != .release and app.store != null and app.store != store and !app.readOnly()) {
         for (app.panes.items) |pane| {
-            if (liveShell(pane) and pane.attached == null and pane.binding.id == null) try keep.append(allocator, pane);
+            // 手动 attach 只是本地 shell 的前台命令，原 PTY 及其中的任务始终属于原工作区。
+            if (liveShell(pane)) try keep.append(allocator, pane);
         }
     }
     var path: [std.fs.max_path_bytes]u8 = undefined;
@@ -193,7 +197,7 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
         if (!store.read_only) {
             for (locals) |pane| {
                 if (pane.number != record.number or !liveShell(pane) or contains(panes.items, pane)) continue;
-                // 切到后台后才完成的 attach 仍属于原 PTY，分离后应回到同一个 shell。
+                // 无论 attach 在切换前还是切换后完成，分离后都应回到同一个 shell。
                 if (record.session_id) |id| {
                     if (!std.mem.eql(u8, id, &(pane.binding.id orelse continue))) continue;
                 } else if (pane.binding.id != null) continue;
@@ -231,7 +235,7 @@ fn restore(app: *App, store: *persistence.Store, snapshot: ?persistence.Snapshot
     if (app.status) |message| app.allocator.free(message);
     app.status = null;
     if (cached) |i| {
-        var group = app.parked.swapRemove(i);
+        var group = app.parked.orderedRemove(i);
         for (group.panes.items) |pane| if (!contains(panes.items, pane)) pane.deinit();
         group.panes.deinit(allocator);
     }
@@ -288,8 +292,8 @@ fn liveShell(pane: *Pane) bool {
 
 fn reusable(app: *const App, claimed: []const *Pane, id: []const u8, observe: bool, force: bool) ?*Pane {
     for (app.panes.items) |pane| {
+        if (!pane.managed or pane.detaching or pane.pty_eof) continue;
         const state = (pane.attached orelse continue).value;
-        if (app.store == null or pane.detaching or pane.pty_eof) continue;
         if (state.read_only != observe or state.requested_read_only != observe or (force and state.read_only)) continue;
         if (!std.mem.eql(u8, state.session_id orelse continue, id)) continue;
         if (std.mem.indexOfScalar(*Pane, claimed, pane) == null) return pane;
@@ -300,6 +304,24 @@ fn reusable(app: *const App, claimed: []const *Pane, id: []const u8, observe: bo
 fn retire(app: *App, pane: *Pane) void {
     if (pane.control == null or pane.pty_eof or pane.pid == 0 or (!pane.managed and pane.binding.id == null)) return pane.deinit();
     app.retiring.appendAssumeCapacity(pane);
+}
+
+fn retirePanes(app: *App, panes: *std.ArrayList(*Pane)) void {
+    for (panes.items) |pane| retire(app, pane);
+    panes.clearRetainingCapacity();
+}
+
+// 离开时，后台手动连接也可能还有尚未送完的粘贴。外层分屏继续由原界面使用。
+fn retireWorkspaces(app: *App) !void {
+    var count = app.panes.items.len;
+    for (app.parked.items) |group| {
+        if (group.owner == .workspace) count += group.panes.items.len;
+    }
+    try app.retiring.ensureUnusedCapacity(app.allocator, count);
+    retirePanes(app, &app.panes);
+    for (app.parked.items) |*group| {
+        if (group.owner == .workspace) retirePanes(app, &group.panes);
+    }
 }
 
 pub fn prepareRetiring(app: *App, events: []c.struct_pollfd) void {
@@ -345,11 +367,7 @@ pub fn shutdown(app: *App, signals: c_int, reason: Exit) !void {
     if (app.store != null) app.cancelResize();
     // 即使存档失败也要把已接受的输入送完。
     const saved = flush(app);
-    if (app.store != null) {
-        try app.retiring.ensureUnusedCapacity(app.allocator, app.panes.items.len);
-        for (app.panes.items) |pane| retire(app, pane);
-        app.panes.clearRetainingCapacity();
-    }
+    if (app.store != null) try retireWorkspaces(app);
     // 返回普通分屏后也可能有尚未送完的输入。正常退出时只要终端仍在，就允许用户等待或取消。
     if (app.retiring.items.len != 0) try waitForDrains(app, signals, reason);
     return saved;
@@ -474,7 +492,7 @@ pub fn pick(app: *App, event: vaxis.Event) !void {
         app.leaving = true;
         return;
     }
-    if (chosen.tab == .workspaces) return openLayout(app, chosen.name(), action == .takeover, .existing);
+    if (chosen.tab == .workspaces) return openLayout(app, chosen.name(), if (action == .takeover) .takeover else .normal, .existing);
     if (app.readOnly()) return error.WorkspaceReadOnly;
     const id = &chosen.sessions[chosen.selected].id;
     const live = try identity.resolveLive(app.allocator, id);
@@ -494,7 +512,7 @@ pub fn cycle(app: *App, forward: bool) !void {
     for (names, 0..) |name, i| {
         if (!std.mem.eql(u8, name, current.name)) continue;
         const index = if (forward) (i + 1) % names.len else (i + names.len - 1) % names.len;
-        return openLayout(app, names[index], false, .existing);
+        return openLayout(app, names[index], .normal, .existing);
     }
 }
 
@@ -512,11 +530,18 @@ fn handleControl(app: *App, message: []const u8) !void {
     } else if (std.mem.startsWith(u8, message, commands.release)) {
         const name = message[commands.release.len..];
         if (background(app, name)) |i| {
-            var group = app.parked.swapRemove(i);
+            try app.parked.items[i].owner.workspace.flush();
+            try app.retiring.ensureUnusedCapacity(app.allocator, app.parked.items[i].panes.items.len);
+            var group = app.parked.orderedRemove(i);
+            retirePanes(app, &group.panes);
             group.deinit(app.allocator);
             return;
         }
         if (!std.mem.eql(u8, store.name, name) or store.read_only) return error.WorkspaceBusy;
+        // 只移交当前工作区。先构建最近使用的后台布局，成功后才释放当前编辑锁。
+        if (app.parked.getLastOrNull()) |last| {
+            if (last.owner == .workspace) return openLayout(app, last.owner.workspace.name, .release, .existing);
+        }
         try ready(app);
         try store.downgrade();
         app.leaving = true;

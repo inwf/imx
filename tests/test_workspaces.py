@@ -7,6 +7,7 @@ import signal
 import time
 
 import pexpect
+import psutil
 import pytest
 
 from conftest import ScreenProcess
@@ -48,6 +49,88 @@ def active(sessions, count=1, *, online=0, name="dev"):
 def attach(child, name, number=0):
     child.sendline(f"imx attach {name}")
     child.expect_screen(f"{number}: {name} ")
+
+
+def start_local_job(sessions, child):
+    child.sendline("sleep 180 & echo $$ $! >local.pids")
+    child.expect_prompt()
+    shell, job = (sessions.path / "local.pids").read_text().split()
+    return psutil.Process(int(shell)), psutil.Process(int(job))
+
+
+def test_completed_attach_keeps_local_shell_and_job_across_switch(sessions):
+    ops = spawn_workspace(sessions, "ops")
+    ops.expect_prompt()
+    leave(ops)
+    child = spawn_workspace(sessions)
+    child.expect_prompt()
+    shell, job = start_local_job(sessions, child)
+    attach(child, "api")
+    active(sessions, online=1)
+    child.send("\x1b]")
+    child.expect_screen("[ops]")
+    child.send("\x1b[")
+    child.expect_screen("[dev]")
+    child.expect_screen("0: api ")
+    assert shell.is_running() and job.is_running()
+    child.send("\x1b\\")
+    child.expect_screen("0: shell ")
+    child.sendline("printf 'local-%s-%s\\n' $$ $!")
+    child.expect_screen(f"local-{shell.pid}-{job.pid}")
+    active(sessions)
+    leave(child)
+    assert not shell.is_running() and not job.is_running()
+
+
+def test_shared_session_detach_keeps_destination_binding(sessions):
+    ops = spawn_workspace(sessions, "ops")
+    ops.expect_prompt()
+    attach(ops, "api")
+    leave(ops)
+    original = saved(sessions, "ops")["panes"]
+    child = spawn_workspace(sessions)
+    child.expect_prompt()
+    attach(child, "api")
+    child.send("\x1b]")
+    child.expect_screen("[ops]")
+    child.expect_screen("0: api ")
+    child.send("\x1b\\")
+    child.expect(pexpect.EOF, timeout=3)
+    assert saved(sessions, "ops")["panes"] == original
+    assert saved(sessions)["panes"] == original
+    assert [s["NAME"] for s in sessions.sessions()] == ["api"]
+
+
+@pytest.mark.parametrize("outer", [False, True])
+def test_foreground_takeover_returns_to_background_workspace(sessions, outer):
+    if outer:
+        child = sessions.spawn(None, initialize=False)
+        child.expect_prompt()
+        child.sendline("export OUTER=kept; imx ws dev")
+        child.expect_screen("[dev]")
+    else:
+        child = spawn_workspace(sessions)
+    child.expect_prompt()
+    shell, job = start_local_job(sessions, child)
+    child.sendline("imx ws ops")
+    child.expect_screen("[ops]")
+    active(sessions, name="ops")
+    takeover = spawn_workspace(sessions, "ops", takeover=True)
+    takeover.expect_prompt()
+    child.wait_screen(lambda: "[dev]" in child.screen.display[-1], timeout=3)
+    assert shell.is_running() and job.is_running()
+    assert {row["NAME"]: row["CLIENTS"] for row in ws_rows(sessions)} == {"dev": "1", "ops": "1"}
+    assert sessions.run("ws", "rm", "dev", check=False).returncode != 0
+    child.sendline("printf 'resumed-%s\\n' $$")
+    child.expect_screen(f"resumed-{shell.pid}")
+    leave(takeover)
+    if outer:
+        child.send("\x1bsl")
+        child.wait_screen(lambda: "[dev]" not in child.screen.display[-1])
+        child.sendline("printf 'outer-%s\\n' \"$OUTER\"")
+        child.expect_screen("outer-kept")
+    else:
+        leave(child)
 
 
 def test_plain_workspace_splits_save_only_layout_and_focus(sessions):
@@ -494,8 +577,6 @@ def test_sixteen_live_sessions_restore_with_stable_numbers_and_layout(sessions):
 
 
 def test_slow_restore_does_not_block_other_panes_or_switching(sessions):
-    import psutil
-
     c = spawn_workspace(sessions)
     c.expect_prompt()
     attach(c, "slow")

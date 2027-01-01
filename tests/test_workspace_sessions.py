@@ -208,6 +208,21 @@ def test_switch_workspace_drains_a_large_paste(sessions, output_bytes, delay):
     sessions.wait(lambda: all(s["CLIENTS"] == "0" for s in sessions.sessions()))
 
 
+def test_takeover_drains_pending_paste_in_background_workspace(sessions):
+    with switch_with_pending_paste(sessions) as (child, packet):
+        replacement = spawn_workspace(sessions, takeover=True)
+        replacement.expect_screen("[dev]")
+        child.sendline("printf 'still-%s\\n' responsive")
+        child.expect_screen("still-responsive")
+        assert "[ops]" in child.screen.display[-1]
+    path = sessions.path / "received"
+    sessions.wait(lambda: path.exists() and path.stat().st_size >= len(packet), timeout=30)
+    assert path.read_bytes() == packet.encode()
+    replacement.expect_screen("0: paste ")
+    leave(replacement)
+    leave(child)
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_exit_with_pending_paste_waits_for_delivery_or_explicit_cancel(sessions, cancel):
     with switch_with_pending_paste(sessions) as (child, packet):
